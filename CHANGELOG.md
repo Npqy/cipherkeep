@@ -2,6 +2,19 @@
 
 本文件记录 CipherKeep 的重要用户可见变更和安全修复。版本遵循语义化版本规范。
 
+## [0.1.3] - 2026-12-12
+
+安全加固版本，不改变 PMB1 文件格式、Argon2id 参数或 XChaCha20-Poly1305 加密格式：
+
+- 清除 egui 撤销历史中的主密码和密码本正文，并限制正文撤销深度
+- 重构剪贴板复制完成确认、随机令牌、带密钥摘要和 30 秒硬截止时间
+- Wayland 改用 `wl-clipboard-rs` foreground owner，复制助手在父进程退出时联动终止
+- 为解锁、创建和保存任务增加协作式取消，超时后等待敏感对象释放再解除阻塞
+- 增加主密码、搜索词和正文的输入字节上限
+- 拒绝常见弱口令、重复模式和明显的顺序或低熵主密码
+- 增加 `.cipherkeep.version` 本地回滚检测记录和明确的用户确认流程
+- 增加 hardened Release 配置、CycloneDX SBOM、构建来源证明和固定版本安全工具
+
 ## [0.1.2] - 2026-12-12
 
 - 将密码本固定保存到 `$HOME/.password/.cipherkeep.pmb`
@@ -26,5 +39,6 @@
 - 实现受限剪贴板子进程和定时条件清理
 - 增加 MIT 许可证、安全策略、长期支持说明和项目文档
 
+[0.1.3]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.2
 [0.1.0]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.0

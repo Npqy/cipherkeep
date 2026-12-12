@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::{

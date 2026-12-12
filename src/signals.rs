@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]

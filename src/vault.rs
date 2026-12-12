@@ -16,6 +16,12 @@ use std::os::unix::fs::PermissionsExt;
 pub const MAX_PASSWORD_BOOK_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BOOK_DIRECTORY_NAME: &str = ".password";
 pub const DEFAULT_BOOK_FILE_NAME: &str = ".cipherkeep.pmb";
+pub const DEFAULT_ROLLBACK_RECORD_FILE_NAME: &str = ".cipherkeep.version";
+
+const ROLLBACK_RECORD_MAGIC: &[u8; 4] = b"CKV1";
+const MAX_ROLLBACK_RECORD_BYTES: u64 = 128;
+const ROLLBACK_RECORD_BODY_LEN: usize = ROLLBACK_RECORD_MAGIC.len() + 8 + 8 + 32;
+const ROLLBACK_RECORD_LEN: usize = ROLLBACK_RECORD_BODY_LEN + 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
@@ -38,6 +44,33 @@ impl FileVersion {
             digest: digest.into(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackStatus {
+    FirstUse,
+    Current { generation: u64 },
+    Mismatch { generation: u64 },
+    Unverifiable(String),
+}
+
+impl RollbackStatus {
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            Self::FirstUse | Self::Current { .. } => None,
+            Self::Mismatch { generation } => Some(format!(
+                "检测到密码本版本与上次记录不一致（记录代数 {generation}）。这可能来自主动恢复备份，也可能是旧版密文回滚。保存前请确认当前版本是否正确。"
+            )),
+            Self::Unverifiable(reason) => Some(format!(
+                "无法验证密码本本地版本记录：{reason}。继续操作前请先确认当前密码本来源。"
+            )),
+        }
+    }
+}
+
+struct RollbackRecord {
+    generation: u64,
+    version: FileVersion,
 }
 
 pub fn default_book_path() -> Result<PathBuf> {
@@ -94,34 +127,228 @@ fn read_snapshot(path: &Path) -> Result<(Vec<u8>, FileVersion)> {
     Ok((bytes, version))
 }
 
+fn rollback_record_path(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("密码本路径必须包含父目录"))?;
+    Ok(parent.join(DEFAULT_ROLLBACK_RECORD_FILE_NAME))
+}
+
+fn read_optional_private_file(path: &Path, maximum_bytes: u64) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("版本记录不能是符号链接: {}", path.display())
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            bail!("版本记录必须是普通文件: {}", path.display())
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取版本记录: {}", path.display()))
+        }
+    }
+
+    let file = storage::open_private_vault_file(path, maximum_bytes)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > maximum_bytes {
+        bail!("版本记录文件过大");
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(maximum_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > maximum_bytes {
+        bail!("版本记录文件过大");
+    }
+    Ok(Some(bytes))
+}
+
+fn encode_rollback_record(record: &RollbackRecord) -> Vec<u8> {
+    let mut body = Vec::with_capacity(ROLLBACK_RECORD_LEN);
+    body.extend_from_slice(ROLLBACK_RECORD_MAGIC);
+    body.extend_from_slice(&record.generation.to_le_bytes());
+    body.extend_from_slice(&record.version.length.to_le_bytes());
+    body.extend_from_slice(&record.version.digest);
+    let checksum = Blake2s256::digest(&body);
+    body.extend_from_slice(&checksum);
+    body
+}
+
+fn decode_rollback_record(bytes: &[u8]) -> Result<RollbackRecord> {
+    if bytes.len() != ROLLBACK_RECORD_LEN
+        || &bytes[..ROLLBACK_RECORD_MAGIC.len()] != ROLLBACK_RECORD_MAGIC
+    {
+        bail!("版本记录格式无效");
+    }
+    let body = &bytes[..ROLLBACK_RECORD_BODY_LEN];
+    let checksum = &bytes[ROLLBACK_RECORD_BODY_LEN..];
+    if Blake2s256::digest(body).as_slice() != checksum {
+        bail!("版本记录校验失败");
+    }
+
+    let mut offset = ROLLBACK_RECORD_MAGIC.len();
+    let generation = read_u64(bytes, &mut offset)?;
+    let length = read_u64(bytes, &mut offset)?;
+    let digest: [u8; 32] = bytes
+        .get(offset..offset + 32)
+        .ok_or_else(|| anyhow!("版本记录摘要不完整"))?
+        .try_into()
+        .expect("the checked slice has the required length");
+    Ok(RollbackRecord {
+        generation,
+        version: FileVersion { length, digest },
+    })
+}
+
+fn read_u64(bytes: &[u8], offset: &mut usize) -> Result<u64> {
+    let value = bytes
+        .get(*offset..*offset + 8)
+        .ok_or_else(|| anyhow!("版本记录整数不完整"))?;
+    *offset += 8;
+    Ok(u64::from_le_bytes(
+        value.try_into().expect("the checked slice has eight bytes"),
+    ))
+}
+
+pub fn record_current_version(path: &Path, version: &FileVersion) -> Result<u64> {
+    write_current_version(path, version, false)
+}
+
+pub fn acknowledge_current_version(path: &Path, version: &FileVersion) -> Result<u64> {
+    write_current_version(path, version, true)
+}
+
+fn write_current_version(
+    path: &Path,
+    version: &FileVersion,
+    recover_corrupt_record: bool,
+) -> Result<u64> {
+    let record_path = rollback_record_path(path)?;
+    let existing = read_optional_private_file(&record_path, MAX_ROLLBACK_RECORD_BYTES)?;
+    let generation = match existing.as_deref() {
+        Some(bytes) => match decode_rollback_record(bytes) {
+            Ok(record) => record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("版本记录代数溢出"))?,
+            Err(error) if recover_corrupt_record => {
+                let _ = error;
+                1
+            }
+            Err(error) => return Err(error),
+        },
+        None => 1,
+    };
+    let record = RollbackRecord {
+        generation,
+        version: version.clone(),
+    };
+    let encoded = encode_rollback_record(&record);
+    match existing {
+        Some(expected) => {
+            let replaced = storage::atomic_replace_if(
+                &record_path,
+                &encoded,
+                MAX_ROLLBACK_RECORD_BYTES,
+                |current| current == expected,
+            )?;
+            if !replaced {
+                bail!("版本记录在保存期间被其他程序修改");
+            }
+        }
+        None => storage::atomic_create(&record_path, &encoded)?,
+    }
+    Ok(generation)
+}
+
+pub fn rollback_status(path: &Path, current: &FileVersion) -> RollbackStatus {
+    let result = (|| -> Result<RollbackStatus> {
+        let record_path = rollback_record_path(path)?;
+        let Some(bytes) = read_optional_private_file(&record_path, MAX_ROLLBACK_RECORD_BYTES)?
+        else {
+            record_current_version(path, current)?;
+            return Ok(RollbackStatus::FirstUse);
+        };
+        let record = decode_rollback_record(&bytes)?;
+        if record.version == *current {
+            Ok(RollbackStatus::Current {
+                generation: record.generation,
+            })
+        } else {
+            Ok(RollbackStatus::Mismatch {
+                generation: record.generation,
+            })
+        }
+    })();
+    result.unwrap_or_else(|error| RollbackStatus::Unverifiable(format!("{error:#}")))
+}
+
+#[cfg(test)]
 pub fn open_password_book(
     path: &Path,
     password: &[u8],
 ) -> Result<(zeroize::Zeroizing<String>, SessionKey, FileVersion)> {
+    open_password_book_cancellable(path, password, || false)
+}
+
+pub fn open_password_book_cancellable(
+    path: &Path,
+    password: &[u8],
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(zeroize::Zeroizing<String>, SessionKey, FileVersion)> {
+    bail_if_cancelled(&is_cancelled)?;
     storage::validate_private_vault(path)?;
+    bail_if_cancelled(&is_cancelled)?;
     let (ciphertext, version) = read_snapshot(path)?;
+    bail_if_cancelled(&is_cancelled)?;
     let (plaintext, session) = crypto::decrypt_with_session(&ciphertext, password)?;
+    bail_if_cancelled(&is_cancelled)?;
     let text = std::str::from_utf8(&plaintext)
         .map_err(|_| anyhow!("密码本内容不是有效的 UTF-8 文本"))?
         .to_owned();
+    bail_if_cancelled(&is_cancelled)?;
     Ok((zeroize::Zeroizing::new(text), session, version))
 }
 
+#[cfg(test)]
 pub fn create_password_book(path: &Path, password: &[u8]) -> Result<(SessionKey, FileVersion)> {
+    create_password_book_cancellable(path, password, || false)
+}
+
+pub fn create_password_book_cancellable(
+    path: &Path,
+    password: &[u8],
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(SessionKey, FileVersion)> {
+    bail_if_cancelled(&is_cancelled)?;
     let (ciphertext, session) = crypto::encrypt_new(b"", password)?;
+    bail_if_cancelled(&is_cancelled)?;
     storage::atomic_create(path, &ciphertext)?;
     Ok((session, FileVersion::from_bytes(&ciphertext)))
 }
 
+#[cfg(test)]
 pub fn save_password_book(
     path: &Path,
     session: &SessionKey,
     content: &str,
     expected_version: &FileVersion,
 ) -> Result<FileVersion> {
+    save_password_book_cancellable(path, session, content, expected_version, || false)
+}
+
+pub fn save_password_book_cancellable(
+    path: &Path,
+    session: &SessionKey,
+    content: &str,
+    expected_version: &FileVersion,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<FileVersion> {
+    bail_if_cancelled(&is_cancelled)?;
     storage::validate_private_vault(path)?;
     validate_content_length(content.len())?;
+    bail_if_cancelled(&is_cancelled)?;
     let ciphertext = session.encrypt(content.as_bytes())?;
+    bail_if_cancelled(&is_cancelled)?;
     let replaced = storage::atomic_replace_if(
         path,
         &ciphertext,
@@ -132,6 +359,13 @@ pub fn save_password_book(
         bail!("密码本已被其他程序或窗口修改。为避免覆盖，请重新解锁后再保存");
     }
     Ok(FileVersion::from_bytes(&ciphertext))
+}
+
+fn bail_if_cancelled(is_cancelled: &impl Fn() -> bool) -> Result<()> {
+    if is_cancelled() {
+        bail!("操作已取消");
+    }
+    Ok(())
 }
 
 fn validate_content_length(content_length: usize) -> Result<()> {
@@ -197,6 +431,105 @@ mod tests {
         let (content, _, _) = open_password_book(&path, password).unwrap();
         assert_eq!(content.as_str(), "reopened session works");
         assert!(open_password_book(&path, b"wrong-password").is_err());
+    }
+
+    #[test]
+    fn cancelled_create_does_not_publish_a_password_book() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+
+        let error =
+            match create_password_book_cancellable(&path, b"graphical-password-2026", || true) {
+                Ok(_) => panic!("cancelled create unexpectedly succeeded"),
+                Err(error) => error,
+            };
+
+        assert!(error.to_string().contains("取消"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cancelled_open_drops_the_sensitive_result() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+        let (session, version) = create_password_book(&path, b"graphical-password-2026").unwrap();
+        save_password_book(&path, &session, "secret content", &version).unwrap();
+
+        let error = match open_password_book_cancellable(&path, b"graphical-password-2026", || true)
+        {
+            Ok(_) => panic!("cancelled open unexpectedly succeeded"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("取消"));
+    }
+
+    #[test]
+    fn cancelled_save_leaves_the_previous_revision_in_place() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+        let (session, version) = create_password_book(&path, b"graphical-password-2026").unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let error = save_password_book_cancellable(
+            &path,
+            &session,
+            "must not be written",
+            &version,
+            || true,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("取消"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn detects_a_previously_recorded_rollback() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+        let password = b"graphical-password-2026";
+        let (session, first_version) = create_password_book(&path, password).unwrap();
+        let first_ciphertext = fs::read(&path).unwrap();
+
+        assert_eq!(
+            rollback_status(&path, &first_version),
+            RollbackStatus::FirstUse
+        );
+        assert_eq!(
+            rollback_status(&path, &first_version),
+            RollbackStatus::Current { generation: 1 }
+        );
+
+        let second_version =
+            save_password_book(&path, &session, "new revision", &first_version).unwrap();
+        assert_eq!(record_current_version(&path, &second_version).unwrap(), 2);
+        fs::write(&path, first_ciphertext).unwrap();
+        let (_, restored_version) = read_snapshot(&path).unwrap();
+
+        assert_eq!(
+            rollback_status(&path, &restored_version),
+            RollbackStatus::Mismatch { generation: 2 }
+        );
+    }
+
+    #[test]
+    fn corrupt_version_record_requires_explicit_recovery() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+        let (_, version) = create_password_book(&path, b"graphical-password-2026").unwrap();
+        record_current_version(&path, &version).unwrap();
+        fs::write(rollback_record_path(&path).unwrap(), b"corrupt").unwrap();
+
+        assert!(matches!(
+            rollback_status(&path, &version),
+            RollbackStatus::Unverifiable(_)
+        ));
+        acknowledge_current_version(&path, &version).unwrap();
+        assert_eq!(
+            rollback_status(&path, &version),
+            RollbackStatus::Current { generation: 1 }
+        );
     }
 
     #[test]
