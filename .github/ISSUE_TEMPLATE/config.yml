@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私密报告安全漏洞
+    url: https://github.com/Npqy/cipherkeep/security/advisories/new
+    about: 安全漏洞不要创建公开 Issue，请通过 GitHub Security Advisory 私下报告。
+  - name: 阅读贡献指南
+    url: https://github.com/Npqy/cipherkeep/blob/main/CONTRIBUTING.md
+    about: 提交代码前请先了解开发检查、测试要求和提交规范。

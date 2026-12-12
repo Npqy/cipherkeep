@@ -1,0 +1,78 @@
+name: Bug 报告
+description: 报告可重复的非安全功能问题
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请勿在这里粘贴真实主密码、明文密码本、`.pmb` 文件、密钥或 Token。
+
+        安全漏洞不要创建公开 Issue，请使用仓库 Security 页面中的私密漏洞报告功能。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清楚说明发生了什么，以及这个问题为什么需要修复。
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: CipherKeep 版本
+      description: 请填写版本、提交哈希或 Release 标签。
+      placeholder: "例如 0.1.0 或提交哈希"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display_server
+    attributes:
+      label: 图形环境
+      options:
+        - Wayland
+        - X11
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 请使用专门创建的测试密码本和测试主密码。
+      placeholder: |
+        1. 启动 CipherKeep
+        2. 创建测试密码本
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 系统信息
+      description: 可提供 Linux 发行版、桌面环境、Rust 版本和相关图形驱动信息；请删除个人路径和秘密。
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认这不是安全漏洞，并已删除真实秘密和敏感数据。
+          required: true
