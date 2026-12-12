@@ -5,7 +5,6 @@ edition = "2021"
 description = "CipherKeep: a local, encrypted desktop password vault"
 license = "MIT"
 repository = "https://github.com/Npqy/cipherkeep"
-homepage = "https://github.com/Npqy/cipherkeep"
 readme = "README.md"
 
 [dependencies]
