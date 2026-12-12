@@ -36,16 +36,18 @@ type DerivedKey = Zeroizing<[u8; KEY_LEN]>;
 pub struct SessionKey {
     key: Box<DerivedKey>,
     salt: [u8; SALT_LEN],
-    memory_locked: bool,
+    key_memory_locked: bool,
+    argon_memory_locked: bool,
 }
 
 impl SessionKey {
-    fn new(key: DerivedKey, salt: [u8; SALT_LEN]) -> Self {
+    fn new(key: DerivedKey, salt: [u8; SALT_LEN], argon_memory_locked: bool) -> Self {
         let key = Box::new(key);
         let mut session = Self {
             key,
             salt,
-            memory_locked: false,
+            key_memory_locked: false,
+            argon_memory_locked,
         };
         session.lock_memory();
         session
@@ -58,14 +60,18 @@ impl SessionKey {
             let result = unsafe {
                 libc::mlock(self.key.as_slice().as_ptr().cast::<libc::c_void>(), KEY_LEN)
             };
-            self.memory_locked = result == 0;
+            self.key_memory_locked = result == 0;
         }
+    }
+
+    pub fn memory_locked(&self) -> bool {
+        self.key_memory_locked && self.argon_memory_locked
     }
 
     /// Encrypts a new revision with a fresh nonce and the existing session key.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut nonce = [0_u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        fill_random(&mut nonce)?;
         let metadata = build_metadata(VERSION, &self.salt, &nonce);
         let cipher = XChaCha20Poly1305::new_from_slice(self.key.as_slice())
             .map_err(|_| anyhow!("无法初始化加密器"))?;
@@ -85,17 +91,11 @@ impl SessionKey {
     }
 }
 
-impl Clone for SessionKey {
-    fn clone(&self) -> Self {
-        Self::new((*self.key).clone(), self.salt)
-    }
-}
-
 impl Drop for SessionKey {
     fn drop(&mut self) {
         self.key.zeroize();
         #[cfg(unix)]
-        if self.memory_locked {
+        if self.key_memory_locked {
             // SAFETY: the key allocation is still valid and was locked above.
             unsafe {
                 libc::munlock(self.key.as_slice().as_ptr().cast::<libc::c_void>(), KEY_LEN);
@@ -104,7 +104,13 @@ impl Drop for SessionKey {
     }
 }
 
-fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<DerivedKey> {
+fn fill_random(output: &mut [u8]) -> Result<()> {
+    OsRng
+        .try_fill_bytes(output)
+        .map_err(|_| anyhow!("操作系统安全随机数生成失败"))
+}
+
+fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<(DerivedKey, bool)> {
     let params = Params::new(ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST, Some(KEY_LEN))
         .map_err(|_| anyhow!(AUTH_FAILURE))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -133,7 +139,9 @@ fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<DerivedKey> {
         }
     }
     result?;
-    Ok(key)
+    #[cfg(not(unix))]
+    let memory_locked = false;
+    Ok((key, memory_locked))
 }
 
 fn build_metadata(version: u8, salt: &[u8; SALT_LEN], nonce: &[u8; NONCE_LEN]) -> Vec<u8> {
@@ -151,9 +159,9 @@ fn build_metadata(version: u8, salt: &[u8; SALT_LEN], nonce: &[u8; NONCE_LEN]) -
 /// Derives a session key once and encrypts the initial password book revision.
 pub fn encrypt_new(plaintext: &[u8], password: &[u8]) -> Result<(Vec<u8>, SessionKey)> {
     let mut salt = [0_u8; SALT_LEN];
-    OsRng.fill_bytes(&mut salt);
-    let key = derive_key(password, &salt)?;
-    let session = SessionKey::new(key, salt);
+    fill_random(&mut salt)?;
+    let (key, memory_locked) = derive_key(password, &salt)?;
+    let session = SessionKey::new(key, salt, memory_locked);
     let encrypted = session.encrypt(plaintext)?;
     Ok((encrypted, session))
 }
@@ -211,8 +219,8 @@ pub fn decrypt_with_session(
         .try_into()
         .expect("validated nonce length");
 
-    let key = derive_key(password, &salt)?;
-    let session = SessionKey::new(key, salt);
+    let (key, memory_locked) = derive_key(password, &salt)?;
+    let session = SessionKey::new(key, salt, memory_locked);
     let cipher = XChaCha20Poly1305::new_from_slice(session.key.as_slice())
         .map_err(|_| anyhow!(AUTH_FAILURE))?;
     let ciphertext = &data[ciphertext_start..];
@@ -245,9 +253,9 @@ mod tests {
     fn encrypt_legacy(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>> {
         let mut salt = [0_u8; SALT_LEN];
         let mut nonce = [0_u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut salt);
-        OsRng.fill_bytes(&mut nonce);
-        let key = derive_key(password, &salt)?;
+        fill_random(&mut salt)?;
+        fill_random(&mut nonce)?;
+        let (key, _memory_locked) = derive_key(password, &salt)?;
         let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())?;
         let ciphertext = cipher
             .encrypt(XNonce::from_slice(&nonce), plaintext)

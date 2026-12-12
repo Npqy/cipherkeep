@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 use crate::{
     crypto::{self, SessionKey},
     storage,
@@ -7,17 +5,16 @@ use crate::{
 use anyhow::{anyhow, bail, Context, Result};
 use blake2::{Blake2s256, Digest};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 #[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 
 pub const MAX_PASSWORD_BOOK_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_BOOK_DIRECTORY_NAME: &str = ".password";
 pub const DEFAULT_BOOK_FILE_NAME: &str = ".cipherkeep.pmb";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,32 +41,21 @@ impl FileVersion {
 }
 
 pub fn default_book_path() -> Result<PathBuf> {
-    let executable = std::env::current_exe().context("无法确定 cipherkeep 可执行文件位置")?;
-    let directory = executable
-        .parent()
-        .ok_or_else(|| anyhow!("无法确定 cipherkeep 所在目录"))?;
-    let directory = storage::secure_app_directory(directory)?;
-    Ok(directory.join(DEFAULT_BOOK_FILE_NAME))
+    let home = dirs::home_dir().ok_or_else(|| anyhow!("无法确定用户主目录"))?;
+    validate_book_path(
+        home.join(DEFAULT_BOOK_DIRECTORY_NAME)
+            .join(DEFAULT_BOOK_FILE_NAME),
+    )
 }
 
-pub fn normalize_user_path(input: &str) -> Result<PathBuf> {
-    if input.is_empty() {
-        bail!("请输入密码本文件路径");
+fn validate_book_path(path: PathBuf) -> Result<PathBuf> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| anyhow!("密码本路径必须是有效的 UTF-8 文本"))?;
+    if text.chars().any(char::is_control) {
+        bail!("密码本路径不能包含控制字符");
     }
-    let expanded = if input == "~" {
-        dirs::home_dir().ok_or_else(|| anyhow!("无法确定用户主目录"))?
-    } else if let Some(rest) = input.strip_prefix("~/") {
-        dirs::home_dir()
-            .ok_or_else(|| anyhow!("无法确定用户主目录"))?
-            .join(rest)
-    } else {
-        PathBuf::from(input)
-    };
-    if expanded.is_absolute() {
-        Ok(expanded)
-    } else {
-        Ok(std::env::current_dir()?.join(expanded))
-    }
+    Ok(path)
 }
 
 pub fn path_kind(path: &Path) -> Result<PathKind> {
@@ -79,24 +65,14 @@ pub fn path_kind(path: &Path) -> Result<PathKind> {
         }
         Ok(metadata) if metadata.is_file() => Ok(PathKind::File),
         Ok(metadata) if metadata.is_dir() => Ok(PathKind::Directory),
-        Ok(_) => bail!("所选路径不是普通文件"),
+        Ok(_) => bail!("密码本路径不是普通文件"),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(PathKind::Missing),
         Err(error) => Err(error).with_context(|| format!("无法访问文件: {}", path.display())),
     }
 }
 
-fn open_for_read(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
-    options
-        .open(path)
-        .with_context(|| format!("无法读取密码本: {}", path.display()))
-}
-
 fn read_snapshot(path: &Path) -> Result<(Vec<u8>, FileVersion)> {
-    let file = open_for_read(path)?;
+    let file = storage::open_private_vault_file(path, MAX_PASSWORD_BOOK_BYTES)?;
     let metadata = file
         .metadata()
         .with_context(|| format!("无法读取密码本信息: {}", path.display()))?;
@@ -122,6 +98,7 @@ pub fn open_password_book(
     path: &Path,
     password: &[u8],
 ) -> Result<(zeroize::Zeroizing<String>, SessionKey, FileVersion)> {
+    storage::validate_private_vault(path)?;
     let (ciphertext, version) = read_snapshot(path)?;
     let (plaintext, session) = crypto::decrypt_with_session(&ciphertext, password)?;
     let text = std::str::from_utf8(&plaintext)
@@ -142,6 +119,7 @@ pub fn save_password_book(
     content: &str,
     expected_version: &FileVersion,
 ) -> Result<FileVersion> {
+    storage::validate_private_vault(path)?;
     validate_content_length(content.len())?;
     let ciphertext = session.encrypt(content.as_bytes())?;
     let replaced = storage::atomic_replace_if(
@@ -164,10 +142,6 @@ fn validate_content_length(content_length: usize) -> Result<()> {
         bail!("密码本内容过大，超过 64 MiB 上限");
     }
     Ok(())
-}
-
-pub fn remember_path(path: &Path) -> Result<()> {
-    storage::save_config(path)
 }
 
 #[cfg(test)]
@@ -239,32 +213,28 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"external change");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn expands_home_and_rejects_empty_paths() {
-        assert!(normalize_user_path("").is_err());
-        let normalized = normalize_user_path("~/example.pmb").unwrap();
-        assert!(normalized.is_absolute());
-        assert!(normalized.ends_with("example.pmb"));
+    fn rejects_non_utf8_book_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(OsString::from_vec(
+            b"/tmp/cipherkeep-invalid-\xff.pmb".to_vec(),
+        ));
+        assert!(validate_book_path(path).is_err());
     }
 
     #[test]
-    fn default_book_is_hidden_next_to_executable() {
+    fn default_book_is_in_the_private_home_directory() {
         let default_path = default_book_path().unwrap();
-        let executable = std::env::current_exe().unwrap();
+        let home = dirs::home_dir().unwrap();
+        let expected_parent = home.join(DEFAULT_BOOK_DIRECTORY_NAME);
 
-        assert_eq!(default_path.parent(), executable.parent());
+        assert_eq!(default_path.parent(), Some(expected_parent.as_path()));
         assert_eq!(
             default_path.file_name().and_then(|name| name.to_str()),
             Some(DEFAULT_BOOK_FILE_NAME)
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(default_path.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o077,
-            0
         );
     }
 
@@ -302,5 +272,59 @@ mod tests {
 
         assert!(save_password_book(&path, &session, "changed", &version).is_err());
         assert_eq!(fs::read(&target).unwrap(), target_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_rejects_vault_file_readable_by_group_or_others() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+        fs::write(&path, b"encrypted").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let error = match open_password_book(&path, b"password") {
+            Err(error) => error,
+            Ok(_) => panic!("unsafe file permissions were accepted"),
+        };
+
+        assert!(format!("{error:#}").contains("0600"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_rejects_vault_in_unsafe_parent_directory() {
+        let directory = TestDirectory::new();
+        let unsafe_parent = directory.0.join("shared");
+        fs::create_dir(&unsafe_parent).unwrap();
+        fs::set_permissions(&unsafe_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = unsafe_parent.join("passwords.pmb");
+        fs::write(&path, b"encrypted").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let error = match open_password_book(&path, b"password") {
+            Err(error) => error,
+            Ok(_) => panic!("unsafe parent directory was accepted"),
+        };
+
+        assert!(format!("{error:#}").contains("0700"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opening_rejects_symlinked_parent_directory() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("passwords.pmb");
+        fs::write(&path, b"encrypted").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = directory.0.join("alias");
+        std::os::unix::fs::symlink(&directory.0, &alias).unwrap();
+
+        let aliased_path = alias.join("passwords.pmb");
+        let error = match open_password_book(&aliased_path, b"password") {
+            Err(error) => error,
+            Ok(_) => panic!("symlinked parent directory was accepted"),
+        };
+
+        assert!(format!("{error:#}").contains("符号链接"));
     }
 }

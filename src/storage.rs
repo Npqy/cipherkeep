@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: MIT
-
 use anyhow::{anyhow, bail, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
@@ -8,12 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
-
-const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
@@ -34,9 +32,11 @@ fn sync_directory(parent: &Path) -> Result<()> {
     Ok(())
 }
 
-fn temporary_path(path: &Path) -> PathBuf {
+fn temporary_path(path: &Path) -> Result<PathBuf> {
     let mut suffix = [0_u8; 8];
-    OsRng.fill_bytes(&mut suffix);
+    OsRng
+        .try_fill_bytes(&mut suffix)
+        .map_err(|_| anyhow!("操作系统安全随机数生成失败"))?;
     let suffix = suffix
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -45,7 +45,7 @@ fn temporary_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    path.with_file_name(format!(".{name}.{suffix}.tmp"))
+    Ok(path.with_file_name(format!(".{name}.{suffix}.tmp")))
 }
 
 fn parent_directory(path: &Path) -> Result<PathBuf> {
@@ -70,6 +70,7 @@ fn destination_in(parent: &Path, path: &Path) -> Result<PathBuf> {
 
 fn create_private_directories(path: &Path) -> Result<()> {
     if path.is_dir() {
+        verify_directory_without_symlinks(path)?;
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -82,12 +83,47 @@ fn create_private_directories(path: &Path) -> Result<()> {
     builder.mode(0o700);
     match builder.create(path) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Err(error).with_context(|| format!("无法创建目录: {}", path.display()))
         }
     }
+    verify_directory_without_symlinks(path)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_directory_without_symlinks(path: &Path) -> Result<()> {
+    open_no_symlinks(path, libc::O_RDONLY | libc::O_DIRECTORY)
+        .with_context(|| format!("无法安全访问目录: {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn verify_directory_without_symlinks(path: &Path) -> Result<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("目录路径不能包含符号链接: {}", current.display())
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                bail!("路径组件不是目录: {}", current.display())
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("无法读取目录信息: {}", current.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_directory_without_symlinks(_path: &Path) -> Result<()> {
+    bail!("当前平台无法强制私密目录权限，已拒绝敏感文件操作")
 }
 
 #[cfg(unix)]
@@ -97,12 +133,7 @@ fn secure_directory(path: &Path, allow_tighten: bool) -> Result<PathBuf> {
     if symlink_metadata.file_type().is_symlink() || !symlink_metadata.is_dir() {
         bail!("密码本父目录不能是符号链接: {}", path.display());
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let directory = options
-        .open(path)
+    let directory = open_no_symlinks(path, libc::O_RDONLY | libc::O_DIRECTORY)
         .with_context(|| format!("无法安全打开密码本目录: {}", path.display()))?;
     let mut metadata = directory
         .metadata()
@@ -136,10 +167,87 @@ fn secure_directory(_path: &Path, _allow_tighten: bool) -> Result<PathBuf> {
     bail!("当前平台无法强制私密目录权限，已拒绝敏感文件操作")
 }
 
-/// Tightens an application-owned directory, then returns its canonical path.
-pub fn secure_app_directory(path: &Path) -> Result<PathBuf> {
-    create_private_directories(path)?;
-    secure_directory(path, true)
+#[cfg(unix)]
+pub fn validate_private_vault(path: &Path) -> Result<()> {
+    open_private_vault_file(path, u64::MAX)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn vault_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_no_symlinks(path: &Path, flags: libc::c_int) -> Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| anyhow!("路径包含无效的 NUL 字符"))?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.mode = 0;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: all pointers reference valid values for the duration of the syscall.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| "无法在不跟随符号链接的情况下打开密码本");
+    }
+    // SAFETY: openat2 returned a new owned file descriptor.
+    Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_no_symlinks(path: &Path, flags: libc::c_int) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(flags | libc::O_NOFOLLOW);
+    options
+        .open(path)
+        .with_context(|| format!("无法安全打开路径: {}", path.display()))
+}
+
+#[cfg(unix)]
+pub fn open_private_vault_file(path: &Path, maximum_bytes: u64) -> Result<File> {
+    let parent = vault_parent(path);
+    let directory = open_no_symlinks(parent, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let directory_metadata = directory.metadata()?;
+    let effective_uid = unsafe { libc::geteuid() };
+    if directory_metadata.uid() != effective_uid || directory_metadata.mode() & 0o077 != 0 {
+        bail!("密码本父目录必须属于当前用户且仅属主可访问（建议 0700）");
+    }
+
+    let file = open_no_symlinks(path, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("密码本路径必须是普通文件");
+    }
+    if metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
+        bail!("密码本文件必须属于当前用户且仅属主可读写（0600）");
+    }
+    if metadata.len() > maximum_bytes {
+        bail!("密码本文件过大");
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub fn open_private_vault_file(_path: &Path, _maximum_bytes: u64) -> Result<File> {
+    bail!("当前平台无法强制私密文件权限")
+}
+
+#[cfg(not(unix))]
+pub fn validate_private_vault(_path: &Path) -> Result<()> {
+    bail!("当前平台无法强制私密文件权限")
 }
 
 fn verify_path_matches_file(path: &Path, file: &File) -> Result<()> {
@@ -157,21 +265,7 @@ fn verify_path_matches_file(path: &Path, file: &File) -> Result<()> {
 }
 
 fn open_regular_limited(path: &Path, maximum_bytes: u64) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
-    let file = options
-        .open(path)
-        .with_context(|| format!("无法读取文件: {}", path.display()))?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        bail!("读取路径不是普通文件: {}", path.display());
-    }
-    if metadata.len() > maximum_bytes {
-        bail!("读取文件超过大小限制: {}", path.display());
-    }
-    Ok(file)
+    open_private_vault_file(path, maximum_bytes)
 }
 
 fn read_open_regular(file: File, maximum_bytes: u64) -> Result<Vec<u8>> {
@@ -208,11 +302,14 @@ impl PreparedTemporary {
 fn write_private_temporary(path: &Path, bytes: &[u8]) -> Result<PreparedTemporary> {
     let (temporary, mut file) = (0..32)
         .find_map(|_| {
-            let candidate = temporary_path(path);
+            let candidate = match temporary_path(path) {
+                Ok(candidate) => candidate,
+                Err(error) => return Some(Err(error)),
+            };
             match create_private_file(&candidate) {
                 Ok(file) => Some(Ok((candidate, file))),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
+                Err(error) => Some(Err(error.into())),
             }
         })
         .transpose()
@@ -239,28 +336,6 @@ fn write_private_temporary(path: &Path, bytes: &[u8]) -> Result<PreparedTemporar
         path: temporary,
         file,
     })
-}
-
-/// Atomically replaces `path` with `bytes` and keeps the final file private.
-///
-/// The temporary file is in the same directory, is created with mode 0600,
-/// and is synced before the rename. The parent directory is synced afterwards.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = parent_directory(path)?;
-    let destination = destination_in(&parent, path)?;
-    let temporary = write_private_temporary(&destination, bytes)?;
-    verify_path_matches_file(&temporary.path, &temporary.file)?;
-    let write_result = (|| -> Result<()> {
-        fs::rename(&temporary.path, &destination)
-            .with_context(|| format!("无法原子替换密码本: {}", destination.display()))?;
-        sync_directory(&parent)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary.path);
-    }
-    write_result
 }
 
 #[cfg(target_os = "linux")]
@@ -447,127 +522,6 @@ where
     bail!("当前文件系统不支持安全原子替换，已拒绝保存");
 }
 
-pub fn config_path() -> Result<PathBuf> {
-    dirs::config_dir()
-        .map(|directory| directory.join("cipherkeep").join("config.toml"))
-        .ok_or_else(|| anyhow!("无法确定用户配置目录"))
-}
-
-fn decode_quoted_path(value: &str) -> Result<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("配置中的 cipherkeep_path 为空");
-    }
-    if !value.starts_with('"') {
-        return Ok(value.to_owned());
-    }
-    if !value.ends_with('"') || value.len() < 2 {
-        bail!("配置中的 cipherkeep_path 引号不完整");
-    }
-
-    let mut decoded = String::new();
-    let mut escaped = false;
-    for character in value[1..value.len() - 1].chars() {
-        if escaped {
-            match character {
-                '\\' => decoded.push('\\'),
-                '"' => decoded.push('"'),
-                'n' => decoded.push('\n'),
-                'r' => decoded.push('\r'),
-                't' => decoded.push('\t'),
-                _ => bail!("配置中的 cipherkeep_path 包含无效转义"),
-            }
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else {
-            decoded.push(character);
-        }
-    }
-    if escaped {
-        bail!("配置中的 cipherkeep_path 转义不完整");
-    }
-    Ok(decoded)
-}
-
-fn parse_config(contents: &str) -> Result<Option<PathBuf>> {
-    let mut cipherkeep_path = None;
-    for (line_number, raw_line) in contents.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| anyhow!("配置文件第 {} 行格式错误", line_number + 1))?;
-        if key.trim() != "cipherkeep_path" {
-            continue;
-        }
-        let value = decode_quoted_path(value)?;
-        if value.is_empty() || value.chars().any(char::is_control) {
-            bail!("配置中的密码本路径无效");
-        }
-        cipherkeep_path = Some(PathBuf::from(value));
-    }
-    Ok(cipherkeep_path)
-}
-
-fn encode_config(cipherkeep_path: &Path) -> Result<String> {
-    let path = cipherkeep_path
-        .to_str()
-        .ok_or_else(|| anyhow!("密码本路径不是有效的 UTF-8 文本"))?;
-    if path.chars().any(char::is_control) {
-        bail!("密码本路径不能包含控制字符");
-    }
-    let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-    Ok(format!("cipherkeep_path = \"{escaped}\"\n"))
-}
-
-fn load_config_from(config_file: &Path) -> Result<Option<PathBuf>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
-    let file = match options.open(config_file) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("无法读取配置文件: {}", config_file.display()))
-        }
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        bail!("配置路径不是文件: {}", config_file.display());
-    }
-    if metadata.len() > MAX_CONFIG_BYTES {
-        bail!("配置文件过大");
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        bail!("配置文件过大");
-    }
-    let contents = String::from_utf8(bytes).context("配置文件不是有效的 UTF-8")?;
-    parse_config(&contents)
-}
-
-fn save_config_to(config_file: &Path, cipherkeep_path: &Path) -> Result<()> {
-    atomic_write(config_file, encode_config(cipherkeep_path)?.as_bytes())
-}
-
-pub fn load_config() -> Result<Option<PathBuf>> {
-    load_config_from(&config_path()?)
-}
-
-pub fn save_config(cipherkeep_path: &Path) -> Result<()> {
-    let config_file = config_path()?;
-    if let Some(parent) = config_file.parent() {
-        secure_app_directory(parent)?;
-    }
-    save_config_to(&config_file, cipherkeep_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,22 +549,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn atomic_write_replaces_file_and_sets_private_permissions() {
-        let directory = TestDirectory::new("atomic");
-        let file = directory.0.join("passwords.enc");
-
-        atomic_write(&file, b"first").unwrap();
-        atomic_write(&file, b"second").unwrap();
-
-        assert_eq!(fs::read(&file).unwrap(), b"second");
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
     }
 
     #[test]
@@ -648,6 +586,24 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_symlinks_above_a_missing_parent_directory() {
+        let directory = TestDirectory::new("symlinked-ancestor");
+        let real_directory = directory.0.join("real");
+        let alias = directory.0.join("alias");
+        fs::create_dir(&real_directory).unwrap();
+        fs::set_permissions(&real_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real_directory, &alias).unwrap();
+
+        let nested = real_directory.join("new-parent");
+        let file = alias.join("new-parent").join("passwords.enc");
+        let error = atomic_create(&file, b"ciphertext").unwrap_err();
+
+        assert!(format!("{error:#}").contains("符号链接"));
+        assert!(!nested.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_parent_directory_accessible_by_other_users() {
@@ -678,31 +634,5 @@ mod tests {
 
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(format!("{error:#}").contains("普通文件"));
-    }
-
-    #[test]
-    fn config_round_trip_handles_special_path_characters() {
-        let directory = TestDirectory::new("config");
-        let config_file = directory.0.join("config.toml");
-        let cipherkeep_path = directory.0.join("my \"notes\"\\passwords.enc");
-
-        save_config_to(&config_file, &cipherkeep_path).unwrap();
-        let loaded = load_config_from(&config_file).unwrap().unwrap();
-
-        assert_eq!(loaded, cipherkeep_path);
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&config_file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
-    fn missing_config_is_not_an_error() {
-        let directory = TestDirectory::new("missing-config");
-        assert_eq!(
-            load_config_from(&directory.0.join("does-not-exist.toml")).unwrap(),
-            None
-        );
     }
 }

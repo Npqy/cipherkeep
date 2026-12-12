@@ -1,9 +1,6 @@
-// SPDX-License-Identifier: MIT
-
 use crate::{
     clipboard,
     crypto::SessionKey,
-    file_browser::{BrowserAction, BrowserKind, FileBrowser},
     signals,
     vault::{self, FileVersion, PathKind},
 };
@@ -16,7 +13,10 @@ use std::{
     fs,
     ops::{Deref, DerefMut},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -226,7 +226,6 @@ impl StatusMessage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingAction {
     Lock,
-    SwitchFile,
     AutoLock,
 }
 
@@ -268,11 +267,9 @@ enum JobKind {
 pub struct CipherKeepApp {
     screen: Screen,
     path: Option<PathBuf>,
-    path_input: String,
-    target_cache: Option<(String, Result<PathKind, String>)>,
     password_input: LockedText,
     confirmation_input: LockedText,
-    session_key: Option<SessionKey>,
+    session_key: Option<Arc<SessionKey>>,
     file_version: Option<FileVersion>,
     content: LockedText,
     dirty: bool,
@@ -282,7 +279,6 @@ pub struct CipherKeepApp {
     show_passwords: bool,
     status: Option<StatusMessage>,
     busy: Option<BackgroundJob>,
-    browser: Option<FileBrowser>,
     pending_action: Option<PendingAction>,
     last_activity_boot: Duration,
     focus_lost_since_boot: Option<Duration>,
@@ -299,50 +295,22 @@ pub struct CipherKeepApp {
 }
 
 impl CipherKeepApp {
-    pub fn new(cc: &CreationContext<'_>, startup_path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &CreationContext<'_>) -> Self {
         configure_egui(&cc.egui_ctx);
 
-        let mut status = None;
-        let configured_path = match startup_path {
-            Some(path) => match normalize_startup_path(path) {
-                Ok(path) => Some(path),
-                Err(error) => {
-                    status = Some(StatusMessage::error(error));
-                    None
-                }
-            },
-            None => match storage_path() {
-                Ok(path) => path,
-                Err(error) => {
-                    status = Some(StatusMessage::error(error));
-                    None
-                }
-            },
+        let (path, status) = match vault::default_book_path() {
+            Ok(path) => (Some(path), None),
+            Err(error) => (
+                None,
+                Some(StatusMessage::error(format!(
+                    "无法确定固定密码本位置: {error}"
+                ))),
+            ),
         };
-        let path = match configured_path {
-            Some(path) => Some(path),
-            None => match vault::default_book_path() {
-                Ok(path) => Some(path),
-                Err(error) => {
-                    if status.is_none() {
-                        status = Some(StatusMessage::error(format!(
-                            "无法建立安全默认路径: {error}"
-                        )));
-                    }
-                    None
-                }
-            },
-        };
-        let path_input = path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
 
         Self {
             screen: Screen::Locked,
             path,
-            path_input,
-            target_cache: None,
             password_input: LockedText::with_capacity(MAX_MASTER_PASSWORD_BYTES),
             confirmation_input: LockedText::with_capacity(MAX_MASTER_PASSWORD_BYTES),
             session_key: None,
@@ -355,7 +323,6 @@ impl CipherKeepApp {
             show_passwords: false,
             status,
             busy: None,
-            browser: None,
             pending_action: None,
             last_activity_boot: boot_time(),
             focus_lost_since_boot: None,
@@ -426,7 +393,8 @@ impl CipherKeepApp {
                     return;
                 }
                 self.content = LockedText::new(content.to_string());
-                self.session_key = Some(session_key);
+                let memory_locked = session_key.memory_locked();
+                self.session_key = Some(Arc::new(session_key));
                 self.file_version = Some(file_version);
                 self.dirty = false;
                 self.content_revision = 0;
@@ -435,8 +403,11 @@ impl CipherKeepApp {
                 self.unlock_failures = 0;
                 self.unlock_blocked_until = None;
                 self.clear_password_fields();
-                self.status = Some(StatusMessage::success("密码验证成功，密码本已解密"));
-                self.remember_current_path();
+                self.status = Some(if memory_locked {
+                    StatusMessage::success("密码验证成功，密码本已解密")
+                } else {
+                    StatusMessage::info("密码本已解密，但系统不允许锁定全部敏感内存，防护已降级")
+                });
             }
             JobMessage::Created {
                 session_key,
@@ -450,15 +421,19 @@ impl CipherKeepApp {
                     return;
                 }
                 self.content = LockedText::new(String::new());
-                self.session_key = Some(session_key);
+                let memory_locked = session_key.memory_locked();
+                self.session_key = Some(Arc::new(session_key));
                 self.file_version = Some(file_version);
                 self.dirty = false;
                 self.content_revision = 0;
                 self.screen = Screen::Editor;
                 self.last_activity_boot = boot_time();
                 self.clear_password_fields();
-                self.status = Some(StatusMessage::success("密码本已创建"));
-                self.remember_current_path();
+                self.status = Some(if memory_locked {
+                    StatusMessage::success("密码本已创建")
+                } else {
+                    StatusMessage::info("密码本已创建，但系统不允许锁定全部敏感内存，防护已降级")
+                });
             }
             JobMessage::Saved {
                 file_version,
@@ -522,17 +497,6 @@ impl CipherKeepApp {
         }
     }
 
-    fn remember_current_path(&mut self) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        if let Err(error) = vault::remember_path(path) {
-            self.status = Some(StatusMessage::info(format!(
-                "密码本已打开，但路径无法写入配置: {error}"
-            )));
-        }
-    }
-
     fn clear_password_fields(&mut self) {
         self.password_input.wipe();
         self.confirmation_input.wipe();
@@ -541,23 +505,13 @@ impl CipherKeepApp {
         self.show_passwords = false;
     }
 
-    fn current_target(&mut self) -> Result<(PathBuf, PathKind), String> {
-        let path =
-            vault::normalize_user_path(&self.path_input).map_err(|error| error.to_string())?;
-        let cached = self
-            .target_cache
+    fn current_target(&self) -> Result<(PathBuf, PathKind), String> {
+        let path = self
+            .path
             .as_ref()
-            .filter(|(cached_path, _)| cached_path == &self.path_input)
-            .map(|(_, kind)| kind.clone());
-        let kind = match cached {
-            Some(result) => result?,
-            None => {
-                let result = vault::path_kind(&path).map_err(|error| error.to_string());
-                self.target_cache = Some((self.path_input.clone(), result.clone()));
-                result?
-            }
-        };
-        Ok((path, kind))
+            .ok_or_else(|| "无法确定固定密码本位置".to_owned())?;
+        let kind = vault::path_kind(path).map_err(|error| error.to_string())?;
+        Ok((path.clone(), kind))
     }
 
     fn unlock(&mut self) {
@@ -570,7 +524,7 @@ impl CipherKeepApp {
             }
         };
         if kind != PathKind::File {
-            self.status = Some(StatusMessage::error("请选择已有的密码本文件"));
+            self.status = Some(StatusMessage::error("固定位置没有可解锁的密码本文件"));
             return;
         }
         if self.password_input.is_empty() {
@@ -613,7 +567,6 @@ impl CipherKeepApp {
             kind: JobKind::Unlock,
             started_at: Instant::now(),
         });
-        self.browser = None;
         self.status = None;
     }
 
@@ -672,7 +625,6 @@ impl CipherKeepApp {
             kind: JobKind::Create,
             started_at: Instant::now(),
         });
-        self.browser = None;
         self.status = None;
     }
 
@@ -735,14 +687,8 @@ impl CipherKeepApp {
         }
     }
 
-    fn perform_action(&mut self, action: PendingAction) {
+    fn perform_action(&mut self, _action: PendingAction) {
         self.lock_current();
-        if matches!(action, PendingAction::SwitchFile) {
-            self.path = None;
-            self.path_input.clear();
-            self.browser = Some(FileBrowser::new(BrowserKind::Open, None));
-            self.status = Some(StatusMessage::info("请选择要打开的密码本"));
-        }
     }
 
     fn lock_current(&mut self) {
@@ -990,45 +936,21 @@ impl CipherKeepApp {
                             });
                             ui.add_space(24.0);
                             ui.label(RichText::new("密码本文件").strong());
-                            ui.horizontal(|ui| {
-                                let browse_width = 74.0;
-                                let input_width =
-                                    (ui.available_width() - browse_width - 8.0).max(180.0);
-                                let response = ui.add_enabled(
-                                    self.busy.is_none(),
-                                    egui::TextEdit::singleline(&mut self.path_input)
-                                        .hint_text(vault::DEFAULT_BOOK_FILE_NAME)
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_width(input_width),
-                                );
-                                if response.changed() {
-                                    self.target_cache = None;
-                                    self.status = None;
-                                    self.clear_password_fields();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.busy.is_none(),
-                                        egui::Button::new("浏览…")
-                                            .min_size(egui::vec2(browse_width, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    let initial_path = vault::normalize_user_path(&self.path_input)
-                                        .ok()
-                                        .or(self.path.clone());
-                                    let existing =
-                                        initial_path.as_deref().is_some_and(|path| path.is_file());
-                                    self.browser = Some(FileBrowser::new(
-                                        if existing {
-                                            BrowserKind::Open
-                                        } else {
-                                            BrowserKind::Save
-                                        },
-                                        initial_path.as_deref(),
-                                    ));
-                                }
-                            });
+                            let path_text = self
+                                .path
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "无法确定".to_owned());
+                            ui.label(
+                                RichText::new(path_text)
+                                    .font(egui::FontId::monospace(14.0))
+                                    .color(MUTED),
+                            );
+                            ui.label(
+                                RichText::new("固定保存在用户主目录的 .password 文件夹")
+                                    .small()
+                                    .color(MUTED),
+                            );
 
                             let target = self.current_target();
                             match &target {
@@ -1041,13 +963,13 @@ impl CipherKeepApp {
                                 }
                                 Ok((_, PathKind::Missing)) => {
                                     ui.label(
-                                        RichText::new("此位置尚无密码本，将创建一个新文件")
+                                        RichText::new("固定位置尚无密码本，将创建一个新文件")
                                             .color(MUTED)
                                             .size(13.0),
                                     );
                                 }
                                 Ok((_, PathKind::Directory)) => {
-                                    ui.colored_label(ERROR, "所选路径是一个目录");
+                                    ui.colored_label(ERROR, "固定密码本路径是一个目录");
                                 }
                                 Err(error) => {
                                     ui.colored_label(ERROR, error);
@@ -1147,7 +1069,6 @@ impl CipherKeepApp {
     fn render_editor(&mut self, root_ui: &mut egui::Ui) {
         let mut save_clicked = false;
         let mut lock_clicked = false;
-        let mut switch_clicked = false;
         let mut template_clicked = false;
 
         egui::Panel::top("cipherkeep_toolbar")
@@ -1180,12 +1101,6 @@ impl CipherKeepApp {
                             .clicked()
                         {
                             lock_clicked = true;
-                        }
-                        if ui
-                            .add_enabled(self.busy.is_none(), egui::Button::new("切换文件"))
-                            .clicked()
-                        {
-                            switch_clicked = true;
                         }
                         if ui
                             .add_enabled(
@@ -1320,9 +1235,6 @@ impl CipherKeepApp {
         }
         if lock_clicked {
             self.request_action(PendingAction::Lock);
-        }
-        if switch_clicked {
-            self.request_action(PendingAction::SwitchFile);
         }
         if template_clicked {
             self.insert_template();
@@ -1460,36 +1372,6 @@ impl CipherKeepApp {
         }
     }
 
-    fn render_browser(&mut self, ctx: &egui::Context) {
-        if self.busy.is_some() {
-            self.browser = None;
-            return;
-        }
-        let Some(browser) = &mut self.browser else {
-            return;
-        };
-        let action = browser.show(ctx);
-        match action {
-            Some(BrowserAction::Chosen(path)) => {
-                let Some(path_text) = path.to_str() else {
-                    self.status = Some(StatusMessage::error(
-                        "不支持非 UTF-8 密码本路径，请选择其他位置",
-                    ));
-                    self.browser = None;
-                    return;
-                };
-                self.path_input = path_text.to_owned();
-                self.path = Some(path);
-                self.target_cache = None;
-                self.browser = None;
-                self.status = None;
-                self.clear_password_fields();
-            }
-            Some(BrowserAction::Cancelled) => self.browser = None,
-            None => {}
-        }
-    }
-
     fn render_status(&self, ui: &mut egui::Ui) {
         if let Some(status) = &self.status {
             ui.add_space(10.0);
@@ -1516,7 +1398,6 @@ impl eframe::App for CipherKeepApp {
             Screen::Locked => self.render_locked(ui),
             Screen::Editor => self.render_editor(ui),
         }
-        self.render_browser(&ctx);
         self.render_pending_dialog(&ctx);
         self.render_close_failure_dialog(&ctx);
         self.render_failed_action_dialog(&ctx);
@@ -1537,10 +1418,6 @@ impl Drop for CipherKeepApp {
         self.confirmation_input.wipe();
         self.search.zeroize();
     }
-}
-
-fn storage_path() -> Result<Option<PathBuf>, String> {
-    crate::storage::load_config().map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -1635,13 +1512,6 @@ fn configure_egui(ctx: &egui::Context) {
     });
 }
 
-fn normalize_startup_path(path: PathBuf) -> Result<PathBuf, String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| "启动参数中的密码本路径不是有效的 UTF-8".to_owned())?;
-    vault::normalize_user_path(text).map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1651,15 +1521,5 @@ mod tests {
         let content = "Alpha beta ALPHA";
         assert_eq!(count_matches(content, "alpha"), 2);
         assert_eq!(count_matches(content, ""), 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn startup_path_rejects_non_utf8_instead_of_lossy_conversion() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let path = PathBuf::from(OsString::from_vec(b"/tmp/cipherkeep-\xff.pmb".to_vec()));
-        assert!(normalize_startup_path(path).is_err());
     }
 }
