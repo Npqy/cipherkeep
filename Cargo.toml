@@ -19,4 +19,4 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 libc = "0.2"
 anyhow = "1"
 thiserror = "2"
-dirs = "5"
+dirs = "7"
