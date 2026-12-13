@@ -1,0 +1,2 @@
+8230b21ce3a33db95fcd9839952acedfb4930a9a2afddb426b5ae875801b0249  cipherkeep-v0.2.1-linux-x86_64.zip
+9eddeb0325a55e3b82e0a6e2c804dd110fec8ef56b394909aea2ebb04902bed2  cipherkeep-v0.2.1-source.zip
