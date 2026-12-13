@@ -1,4 +1,3 @@
-mod clipboard;
 mod crypto;
 mod gui;
 mod signals;
@@ -9,9 +8,6 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     disable_core_dumps();
-    if let Some(exit_code) = clipboard::run_helper_if_requested() {
-        std::process::exit(exit_code);
-    }
     signals::install_shutdown_handlers();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

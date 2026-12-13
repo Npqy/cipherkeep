@@ -357,10 +357,9 @@ dependencies = [
 
 [[package]]
 name = "cipherkeep"
-version = "0.1.4"
+version = "0.2.1"
 dependencies = [
  "anyhow",
- "arboard",
  "argon2",
  "blake2",
  "chacha20poly1305",
@@ -369,7 +368,6 @@ dependencies = [
  "libc",
  "rand",
  "thiserror 2.0.21",
- "wl-clipboard-rs",
  "zeroize",
 ]
 

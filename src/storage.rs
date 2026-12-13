@@ -1,17 +1,28 @@
 use anyhow::{anyhow, bail, Context, Result};
 use rand::{rngs::OsRng, RngCore};
 use std::{
+    ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(target_os = "linux")]
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SYNC_CALLS_BEFORE_FAILURE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
 
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
@@ -22,6 +33,17 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
 }
 
 fn sync_directory(parent: &Path) -> Result<()> {
+    #[cfg(test)]
+    DIRECTORY_SYNC_CALLS_BEFORE_FAILURE.with(|remaining| {
+        if let Some(calls) = remaining.get() {
+            if calls == 0 {
+                remaining.set(None);
+                return Err(anyhow!("模拟目录同步失败"));
+            }
+            remaining.set(Some(calls - 1));
+        }
+        Ok(())
+    })?;
     #[cfg(unix)]
     {
         File::open(parent)
@@ -30,6 +52,13 @@ fn sync_directory(parent: &Path) -> Result<()> {
             .with_context(|| format!("无法同步目录: {}", parent.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn fail_directory_sync_after(successful_calls: usize) {
+    DIRECTORY_SYNC_CALLS_BEFORE_FAILURE.with(|remaining| {
+        remaining.set(Some(successful_calls));
+    });
 }
 
 fn temporary_path(path: &Path) -> Result<PathBuf> {
@@ -59,6 +88,90 @@ fn parent_directory(path: &Path) -> Result<PathBuf> {
     };
     create_private_directories(parent)?;
     secure_directory(parent, false)
+}
+
+struct DestinationLock {
+    file: Option<File>,
+}
+
+impl Drop for DestinationLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(file) = &self.file {
+            // SAFETY: the file descriptor remains owned by `file` until after this call.
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+fn lock_path(destination: &Path) -> Result<PathBuf> {
+    let name = destination
+        .file_name()
+        .ok_or_else(|| anyhow!("密码本路径必须指向一个文件"))?;
+    let mut lock_name = OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(".lock");
+    Ok(destination.with_file_name(lock_name))
+}
+
+fn acquire_destination_lock(parent: &Path, destination: &Path) -> Result<DestinationLock> {
+    let path = lock_path(destination)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options
+        .open(&path)
+        .with_context(|| format!("无法打开保存锁文件: {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("无法读取保存锁文件信息: {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("保存锁路径必须是普通文件: {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        let effective_uid = unsafe { libc::geteuid() };
+        if metadata.uid() != effective_uid {
+            bail!("保存锁文件不属于当前用户: {}", path.display());
+        }
+        if metadata.mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("无法收紧密码本锁文件权限: {}", path.display()))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            // SAFETY: `file` owns a valid descriptor for the duration of the lock.
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if result == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if matches!(
+                error.raw_os_error(),
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+            ) {
+                if Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                bail!("等待其他窗口完成保存超时，请稍后重试");
+            }
+            return Err(error)
+                .with_context(|| format!("无法锁定密码本保存事务: {}", parent.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    bail!("当前平台不支持安全的跨进程保存锁");
+    #[cfg(unix)]
+    Ok(DestinationLock { file: Some(file) })
 }
 
 fn destination_in(parent: &Path, path: &Path) -> Result<PathBuf> {
@@ -384,6 +497,32 @@ fn rename_exchange(first: &Path, second: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+enum RollbackOutcome {
+    RolledBack { warning: Option<String> },
+    ExternalChange(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
+#[cfg(target_os = "linux")]
+fn rollback_exchange_if_ours(
+    temporary: &PreparedTemporary,
+    destination: &Path,
+    parent: &Path,
+) -> RollbackOutcome {
+    if let Err(error) = verify_path_matches_file(destination, &temporary.file) {
+        return RollbackOutcome::ExternalChange(error);
+    }
+    match rename_exchange(&temporary.path, destination) {
+        Ok(()) => RollbackOutcome::RolledBack {
+            warning: sync_directory(parent).err().map(|error| {
+                format!("回滚已发生，但回滚后的目录同步失败，持久化状态不确定：{error:#}")
+            }),
+        },
+        Err(error) => RollbackOutcome::Failed(error.into()),
+    }
+}
+
 fn publish_new_file(temporary: &Path, path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     match rename_noreplace(temporary, path) {
@@ -420,18 +559,32 @@ fn publish_new_file(temporary: &Path, path: &Path) -> Result<()> {
 ///
 /// On Linux this uses `renameat2(RENAME_NOREPLACE)`, with a hard-link fallback
 /// for filesystems that do not support the flag.
-pub fn atomic_create(path: &Path, bytes: &[u8]) -> Result<()> {
+#[derive(Debug)]
+pub struct CreateOutcome {
+    pub warning: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ReplaceOutcome {
+    pub replaced: bool,
+    pub warning: Option<String>,
+}
+
+pub fn atomic_create(path: &Path, bytes: &[u8]) -> Result<CreateOutcome> {
     let parent = parent_directory(path)?;
     let destination = destination_in(&parent, path)?;
+    let _lock = acquire_destination_lock(&parent, &destination)?;
     let temporary = write_private_temporary(&destination, bytes)?;
     verify_path_matches_file(&temporary.path, &temporary.file)?;
     publish_new_file(&temporary.path, &destination)?;
-    sync_directory(&parent).with_context(|| {
-        format!(
-            "密码本已创建，但目录同步失败；请勿重复创建: {}",
-            destination.display()
-        )
-    })
+    match sync_directory(&parent) {
+        Ok(()) => Ok(CreateOutcome { warning: None }),
+        Err(error) => Ok(CreateOutcome {
+            warning: Some(format!(
+                "密码本文件已创建，但目录同步失败，持久化状态不确定：{error:#}"
+            )),
+        }),
+    }
 }
 
 /// Replaces `path` only when the old ciphertext satisfies `matches_expected`.
@@ -443,67 +596,201 @@ pub fn atomic_replace_if<F>(
     bytes: &[u8],
     maximum_old_bytes: u64,
     matches_expected: F,
-) -> Result<bool>
+) -> Result<ReplaceOutcome>
 where
     F: FnOnce(&[u8]) -> bool,
 {
     let parent = parent_directory(path)?;
     let destination = destination_in(&parent, path)?;
+    let _lock = acquire_destination_lock(&parent, &destination)?;
     let mut temporary = write_private_temporary(&destination, bytes)?;
     verify_path_matches_file(&temporary.path, &temporary.file)?;
-    let old_file = open_regular_limited(&destination, maximum_old_bytes)?;
 
     #[cfg(target_os = "linux")]
     match rename_exchange(&temporary.path, &destination) {
         Ok(()) => {
             if let Err(error) = verify_path_matches_file(&destination, &temporary.file) {
-                let _ = rename_exchange(&temporary.path, &destination);
-                return Err(error).context("新密码本文件未正确发布");
+                let recovery_path = temporary.keep();
+                return Err(anyhow!(
+                    "新密码本文件未正确发布（{error}）；检测到目标可能被外部修改，未覆盖外部文件。旧版本保留在 {}",
+                    recovery_path.display()
+                ));
             }
-            let old_reader = match old_file.try_clone() {
+
+            let old_reader = match open_regular_limited(&temporary.path, maximum_old_bytes) {
                 Ok(file) => file,
-                Err(error) => {
-                    let _ = rename_exchange(&temporary.path, &destination);
-                    return Err(error).context("无法复制旧密码本文件描述符");
-                }
-            };
-            let old_ciphertext = match read_open_regular(old_reader, maximum_old_bytes) {
-                Ok(old) => old,
-                Err(error) => {
-                    if let Err(rollback) = rename_exchange(&temporary.path, &destination) {
+                Err(error) => match rollback_exchange_if_ours(&temporary, &destination, &parent) {
+                    RollbackOutcome::RolledBack { warning } => {
+                        return Err(error).context(match warning {
+                            Some(warning) => {
+                                format!("无法打开替换前的密码本版本；{warning}")
+                            }
+                            None => "无法打开替换前的密码本版本".to_owned(),
+                        });
+                    }
+                    RollbackOutcome::ExternalChange(change) => {
                         let recovery_path = temporary.keep();
                         return Err(anyhow!(
-                            "无法核对旧密码本（{error}），且回滚失败（{rollback}）；旧文件保留在 {}",
+                                "无法打开交换后的旧密码本（{error}），且目标被外部修改（{change}）；旧版本保留在 {}",
+                                recovery_path.display()
+                            ));
+                    }
+                    RollbackOutcome::Failed(rollback) => {
+                        let recovery_path = temporary.keep();
+                        return Ok(ReplaceOutcome {
+                                replaced: true,
+                                warning: Some(format!(
+                                    "无法打开交换后的旧密码本（{error}），且回滚失败（{rollback}）；旧文件保留在 {}",
+                                    recovery_path.display()
+                                )),
+                            });
+                    }
+                },
+            };
+            if let Err(error) = verify_path_matches_file(&temporary.path, &old_reader) {
+                match rollback_exchange_if_ours(&temporary, &destination, &parent) {
+                    RollbackOutcome::RolledBack { warning } => {
+                        return Err(error).context(match warning {
+                            Some(warning) => {
+                                format!("旧密码本在交换后发生了变化；{warning}")
+                            }
+                            None => "旧密码本在交换后发生了变化".to_owned(),
+                        });
+                    }
+                    RollbackOutcome::ExternalChange(change) => {
+                        let recovery_path = temporary.keep();
+                        return Err(anyhow!(
+                            "交换后的旧密码本路径被替换（{error}），且目标被外部修改（{change}）；备份保留在 {}",
                             recovery_path.display()
                         ));
                     }
-                    let _ = sync_directory(&parent);
-                    return Err(error).context("无法核对替换前的密码本版本");
+                    RollbackOutcome::Failed(rollback) => {
+                        let recovery_path = temporary.keep();
+                        return Ok(ReplaceOutcome {
+                            replaced: true,
+                            warning: Some(format!(
+                                "交换后的旧密码本路径被替换（{error}），且回滚失败（{rollback}）；备份保留在 {}",
+                                recovery_path.display()
+                            )),
+                        });
+                    }
                 }
+            }
+            let old_ciphertext = match read_open_regular(old_reader, maximum_old_bytes) {
+                Ok(old) => old,
+                Err(error) => match rollback_exchange_if_ours(&temporary, &destination, &parent) {
+                    RollbackOutcome::RolledBack { warning } => {
+                        return Err(error).context(match warning {
+                            Some(warning) => {
+                                format!("无法核对替换前的密码本版本；{warning}")
+                            }
+                            None => "无法核对替换前的密码本版本".to_owned(),
+                        });
+                    }
+                    RollbackOutcome::ExternalChange(change) => {
+                        let recovery_path = temporary.keep();
+                        return Err(anyhow!(
+                                "无法核对旧密码本（{error}），且目标被外部修改（{change}）；旧版本保留在 {}",
+                                recovery_path.display()
+                            ));
+                    }
+                    RollbackOutcome::Failed(rollback) => {
+                        let recovery_path = temporary.keep();
+                        return Ok(ReplaceOutcome {
+                                replaced: true,
+                                warning: Some(format!(
+                                    "无法核对旧密码本（{error}），且回滚失败（{rollback}）；旧文件保留在 {}",
+                                    recovery_path.display()
+                                )),
+                            });
+                    }
+                },
             };
             if matches_expected(&old_ciphertext) {
                 if let Err(error) = sync_directory(&parent) {
-                    let _ = rename_exchange(&temporary.path, &destination);
-                    let _ = sync_directory(&parent);
-                    return Err(error).context("无法持久化密码本替换，已尝试回滚");
+                    match rollback_exchange_if_ours(&temporary, &destination, &parent) {
+                        RollbackOutcome::RolledBack { warning } => {
+                            return Err(match warning {
+                                Some(warning) => {
+                                    anyhow!("无法持久化密码本替换（{error:#}），已回滚；{warning}")
+                                }
+                                None => error.context("无法持久化密码本替换，已回滚"),
+                            });
+                        }
+                        RollbackOutcome::ExternalChange(change) => {
+                            let recovery_path = temporary.keep();
+                            return Err(anyhow!(
+                                "无法持久化密码本替换（{error}），且目标被外部修改（{change}）；旧版本保留在 {}",
+                                recovery_path.display()
+                            ));
+                        }
+                        RollbackOutcome::Failed(rollback) => {
+                            let recovery_path = temporary.keep();
+                            return Ok(ReplaceOutcome {
+                                replaced: true,
+                                warning: Some(format!(
+                                    "新版本已写入，但目录同步失败（{error}），自动回滚也失败（{rollback}）；旧版本保留在 {}",
+                                    recovery_path.display()
+                                )),
+                            });
+                        }
+                    }
                 }
-                if let Err(error) = verify_path_matches_file(&temporary.path, &old_file) {
+                if let Err(error) = verify_path_matches_file(&destination, &temporary.file) {
                     let recovery_path = temporary.keep();
                     return Err(anyhow!(
-                        "新版本已写入，但旧版本备份路径被替换（{error}）；备份保留在 {}",
+                        "密码本在保存过程中被外部修改（{error}）；旧版本保留在 {}",
                         recovery_path.display()
                     ));
                 }
                 if let Err(error) = fs::remove_file(&temporary.path) {
-                    return Err(error).context("新版本已写入，但无法删除旧临时版本");
+                    let recovery_path = temporary.keep();
+                    return Ok(ReplaceOutcome {
+                        replaced: true,
+                        warning: Some(format!(
+                            "新版本已持久化，但无法删除旧临时版本（{error}）；旧版本保留在 {}",
+                            recovery_path.display()
+                        )),
+                    });
                 }
-                sync_directory(&parent).context("新版本已写入，但目录最终同步失败")?;
-                return Ok(true);
+                return match sync_directory(&parent) {
+                    Ok(()) => Ok(ReplaceOutcome {
+                        replaced: true,
+                        warning: None,
+                    }),
+                    Err(error) => Ok(ReplaceOutcome {
+                        replaced: true,
+                        warning: Some(format!(
+                            "新版本已写入，但目录最终同步失败，持久化状态不确定：{error:#}"
+                        )),
+                    }),
+                };
             }
-            rename_exchange(&temporary.path, &destination)
-                .with_context(|| "检测到外部修改，且无法回滚原子替换")?;
-            let _ = sync_directory(&parent);
-            return Ok(false);
+            match rollback_exchange_if_ours(&temporary, &destination, &parent) {
+                RollbackOutcome::RolledBack { warning } => {
+                    return Ok(ReplaceOutcome {
+                        replaced: false,
+                        warning,
+                    });
+                }
+                RollbackOutcome::ExternalChange(change) => {
+                    let recovery_path = temporary.keep();
+                    return Err(anyhow!(
+                        "检测到外部修改（{change}），且目标已被再次替换；旧版本保留在 {}",
+                        recovery_path.display()
+                    ));
+                }
+                RollbackOutcome::Failed(rollback) => {
+                    let recovery_path = temporary.keep();
+                    return Ok(ReplaceOutcome {
+                        replaced: true,
+                        warning: Some(format!(
+                            "检测到外部修改，但无法回滚原子替换（{rollback}）；外部版本保留在 {}",
+                            recovery_path.display()
+                        )),
+                    });
+                }
+            }
         }
         Err(error)
             if matches!(
@@ -525,7 +812,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Barrier,
+    };
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -634,5 +924,56 @@ mod tests {
 
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(format!("{error:#}").contains("普通文件"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_replacements_are_serialized() {
+        let directory = TestDirectory::new("concurrent-replace");
+        let path = directory.0.join("passwords.enc");
+        atomic_create(&path, b"old").unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let handles = [b"new-a".as_slice(), b"new-b".as_slice()]
+            .into_iter()
+            .map(|replacement| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    atomic_replace_if(&path, replacement, 1024, |old| old == b"old")
+                        .unwrap()
+                        .replaced
+                })
+            })
+            .collect::<Vec<_>>();
+        barrier.wait();
+
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|replaced| **replaced).count(), 1);
+
+        let final_contents = fs::read(&path).unwrap();
+        assert!(final_contents == b"new-a" || final_contents == b"new-b");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rollback_directory_sync_failure_is_reported() {
+        let directory = TestDirectory::new("rollback-sync-warning");
+        let path = directory.0.join("passwords.enc");
+        atomic_create(&path, b"old").unwrap();
+
+        fail_directory_sync_after(0);
+        let outcome = atomic_replace_if(&path, b"new", 1024, |_| false).unwrap();
+
+        assert!(!outcome.replaced);
+        assert!(outcome
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("回滚后的目录同步失败")));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
     }
 }

@@ -1,12 +1,11 @@
 use crate::{
-    clipboard,
     crypto::{self, SessionKey},
     signals,
     vault::{self, FileVersion, PathKind},
 };
 use blake2::{Blake2s256, Digest};
 use eframe::{
-    egui::{self, RichText},
+    egui::{self, RichText, TextBuffer},
     CreationContext,
 };
 use std::{
@@ -31,8 +30,8 @@ const MAX_SEARCH_BYTES: usize = 4096;
 const CONTENT_UNDO_DEPTH: usize = 4;
 const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const FOCUS_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
-const CLIPBOARD_CLEAR_TIMEOUT: Duration = Duration::from_secs(27);
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const PASSWORD_FIELD_ID: &str = "cipherkeep_master_password_field";
 const CONFIRMATION_FIELD_ID: &str = "cipherkeep_master_password_confirmation";
 const CONTENT_EDITOR_ID: &str = "cipherkeep_password_book_editor";
@@ -72,8 +71,12 @@ struct LockedText {
 
 impl LockedText {
     fn new(value: String) -> Self {
+        Self::from_zeroizing(Zeroizing::new(value))
+    }
+
+    fn from_zeroizing(value: Zeroizing<String>) -> Self {
         let mut text = Self {
-            value: Zeroizing::new(value),
+            value,
             locked_address: None,
         };
         text.ensure_locked();
@@ -170,6 +173,115 @@ impl Drop for LockedBytes {
     }
 }
 
+struct ByteLimitedText<'a> {
+    text: &'a mut LockedText,
+    maximum_bytes: usize,
+    truncated: bool,
+    undo_history: Option<&'a mut Vec<LockedText>>,
+    mutation_recorded: bool,
+}
+
+impl<'a> ByteLimitedText<'a> {
+    fn locked(text: &'a mut LockedText, maximum_bytes: usize) -> Self {
+        Self {
+            text,
+            maximum_bytes,
+            truncated: false,
+            undo_history: None,
+            mutation_recorded: false,
+        }
+    }
+
+    fn with_undo_history(
+        text: &'a mut LockedText,
+        maximum_bytes: usize,
+        undo_history: &'a mut Vec<LockedText>,
+    ) -> Self {
+        Self {
+            text,
+            maximum_bytes,
+            truncated: false,
+            undo_history: Some(undo_history),
+            mutation_recorded: false,
+        }
+    }
+
+    fn string_mut(&mut self) -> &mut String {
+        self.text
+    }
+
+    fn record_undo_before_mutation(&mut self) {
+        if self.mutation_recorded {
+            return;
+        }
+        let Some(history) = self.undo_history.as_deref_mut() else {
+            return;
+        };
+        push_bounded_history(history, LockedText::new(self.text.to_string()));
+        self.mutation_recorded = true;
+    }
+}
+
+impl TextBuffer for ByteLimitedText<'_> {
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<ByteLimitedText<'static>>()
+    }
+
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.text
+    }
+
+    fn insert_text(&mut self, text: &str, char_index: egui::text::CharIndex) -> usize {
+        let current = self.as_str();
+        let byte_index = current
+            .char_indices()
+            .nth(char_index.0)
+            .map(|(index, _)| index)
+            .unwrap_or(current.len());
+        let remaining = self.maximum_bytes.saturating_sub(current.len());
+        let insert_bytes = floor_utf8_boundary(text, remaining);
+        let inserted = &text[..insert_bytes];
+        if inserted.len() != text.len() {
+            self.truncated = true;
+        }
+        if inserted.is_empty() {
+            return 0;
+        }
+        self.record_undo_before_mutation();
+        let inserted_chars = inserted.chars().count();
+        self.string_mut().insert_str(byte_index, inserted);
+        inserted_chars
+    }
+
+    fn delete_char_range(&mut self, char_range: std::ops::Range<egui::text::CharIndex>) {
+        let current = self.as_str();
+        let byte_start = current
+            .char_indices()
+            .nth(char_range.start.0)
+            .map(|(index, _)| index)
+            .unwrap_or(current.len());
+        let byte_end = current
+            .char_indices()
+            .nth(char_range.end.0)
+            .map(|(index, _)| index)
+            .unwrap_or(current.len());
+        if byte_start >= byte_end {
+            return;
+        }
+        self.record_undo_before_mutation();
+        let string = self.string_mut();
+        let mut tail = string.split_off(byte_end);
+        let mut removed = string.split_off(byte_start);
+        removed.zeroize();
+        string.push_str(&tail);
+        tail.zeroize();
+    }
+}
+
 impl Deref for LockedText {
     type Target = String;
 
@@ -250,16 +362,24 @@ enum JobMessage {
         session_key: SessionKey,
         file_version: FileVersion,
         path: PathBuf,
+        storage_warning: Option<String>,
         marker_warning: Option<String>,
     },
     Saved {
         file_version: FileVersion,
         path: PathBuf,
         revision: u64,
+        storage_warning: Option<String>,
         marker_warning: Option<String>,
+        content: LockedText,
     },
-    Cancelled,
-    Failed(String),
+    Cancelled {
+        content: Option<LockedText>,
+    },
+    Failed {
+        error: String,
+        content: Option<LockedText>,
+    },
 }
 
 struct BackgroundJob {
@@ -270,6 +390,25 @@ struct BackgroundJob {
     started_at: Instant,
     cancel: Arc<AtomicBool>,
     timed_out: bool,
+}
+
+struct SearchCountResult {
+    revision: u64,
+    fingerprint: [u8; 32],
+    count: Option<usize>,
+}
+
+struct SearchJob {
+    receiver: Receiver<SearchCountResult>,
+    revision: u64,
+    fingerprint: [u8; 32],
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for BackgroundJob {
@@ -294,21 +433,23 @@ pub struct CipherKeepApp {
     session_key: Option<Arc<SessionKey>>,
     file_version: Option<FileVersion>,
     content: LockedText,
+    content_undo: Vec<LockedText>,
+    content_redo: Vec<LockedText>,
+    recovery_content: Option<LockedText>,
+    recovery_discard_confirm: bool,
     dirty: bool,
     content_revision: u64,
-    search: String,
+    search: LockedText,
     search_cache: Option<(u64, [u8; 32], usize)>,
+    search_snapshot: Option<(u64, Arc<LockedBytes>)>,
+    search_job: Option<SearchJob>,
+    search_debounce_since: Option<Instant>,
     show_passwords: bool,
     status: Option<StatusMessage>,
     busy: Option<BackgroundJob>,
     pending_action: Option<PendingAction>,
     last_activity_boot: Duration,
     focus_lost_since_boot: Option<Duration>,
-    clipboard_clear_at: Option<Instant>,
-    clipboard_cleanup: Option<clipboard::CleanupToken>,
-    clipboard_copy_job: Option<clipboard::SecureCopy>,
-    clipboard_copy_cancel: Option<mpsc::Sender<()>>,
-    clipboard_job: Option<Receiver<Result<bool, String>>>,
     allow_close: bool,
     close_after_save: bool,
     close_failure_dialog: bool,
@@ -324,8 +465,8 @@ impl CipherKeepApp {
         configure_egui(&cc.egui_ctx);
         reset_text_edit_state(&cc.egui_ctx, PASSWORD_FIELD_ID, 0);
         reset_text_edit_state(&cc.egui_ctx, CONFIRMATION_FIELD_ID, 0);
-        reset_text_edit_state(&cc.egui_ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
-        reset_text_edit_state(&cc.egui_ctx, SEARCH_FIELD_ID, 4);
+        reset_text_edit_state(&cc.egui_ctx, CONTENT_EDITOR_ID, 0);
+        reset_text_edit_state(&cc.egui_ctx, SEARCH_FIELD_ID, 0);
 
         let (path, status) = match vault::default_book_path() {
             Ok(path) => (Some(path), None),
@@ -346,21 +487,23 @@ impl CipherKeepApp {
             session_key: None,
             file_version: None,
             content: LockedText::new(String::new()),
+            content_undo: Vec::new(),
+            content_redo: Vec::new(),
+            recovery_content: None,
+            recovery_discard_confirm: false,
             dirty: false,
             content_revision: 0,
-            search: String::new(),
+            search: LockedText::with_capacity(MAX_SEARCH_BYTES),
             search_cache: None,
+            search_snapshot: None,
+            search_job: None,
+            search_debounce_since: None,
             show_passwords: false,
             status,
             busy: None,
             pending_action: None,
             last_activity_boot: boot_time(),
             focus_lost_since_boot: None,
-            clipboard_clear_at: None,
-            clipboard_cleanup: None,
-            clipboard_copy_job: None,
-            clipboard_copy_cancel: None,
-            clipboard_job: None,
             allow_close: false,
             close_after_save: false,
             close_failure_dialog: false,
@@ -429,31 +572,42 @@ impl CipherKeepApp {
                     ));
                     return;
                 }
-                self.content = LockedText::new(content.to_string());
-                reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
+                let recovered = self.recovery_content.take();
+                let using_recovery = recovered.is_some();
+                self.recovery_discard_confirm = false;
+                self.clear_content_history();
+                self.content = recovered.unwrap_or_else(|| LockedText::from_zeroizing(content));
+                reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, 0);
                 let memory_locked = session_key.memory_locked();
                 self.session_key = Some(Arc::new(session_key));
                 self.file_version = Some(file_version);
-                self.dirty = false;
-                self.content_revision = 0;
+                self.dirty = using_recovery;
+                self.content_revision = u64::from(using_recovery);
                 self.screen = Screen::Editor;
                 self.rollback_warning = rollback_warning;
                 self.last_activity_boot = boot_time();
                 self.unlock_failures = 0;
                 self.unlock_blocked_until = None;
                 self.clear_password_fields();
-                self.status = Some(if self.rollback_warning.is_some() {
+                self.status = Some(if self.rollback_warning.is_some() && using_recovery {
+                    StatusMessage::error(
+                        "已恢复自动锁定前未能保存的修改，但检测到版本异常，请先确认当前版本",
+                    )
+                } else if self.rollback_warning.is_some() {
                     StatusMessage::error("密码本已解锁，但检测到版本异常，请确认当前版本")
+                } else if using_recovery {
+                    StatusMessage::error("已恢复自动锁定前未能保存的修改，请检查内容并重新保存")
                 } else if memory_locked {
-                    StatusMessage::success("密码验证成功，密码本已解密")
+                    StatusMessage::success("密码验证成功，密码本已解密，核心敏感内存已锁定")
                 } else {
-                    StatusMessage::info("密码本已解密，但系统不允许锁定全部敏感内存，防护已降级")
+                    StatusMessage::info("密码本已解密，但系统不允许锁定核心敏感内存，防护已降级")
                 });
             }
             JobMessage::Created {
                 session_key,
                 file_version,
                 path,
+                storage_warning,
                 marker_warning,
             } => {
                 if self.path.as_ref() != Some(&path) {
@@ -462,8 +616,10 @@ impl CipherKeepApp {
                     ));
                     return;
                 }
+                self.clear_content_history();
                 self.content = LockedText::new(String::new());
-                reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
+                self.recovery_discard_confirm = false;
+                reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, 0);
                 let memory_locked = session_key.memory_locked();
                 self.session_key = Some(Arc::new(session_key));
                 self.file_version = Some(file_version);
@@ -473,20 +629,27 @@ impl CipherKeepApp {
                 self.rollback_warning = None;
                 self.last_activity_boot = boot_time();
                 self.clear_password_fields();
-                self.status = Some(if let Some(warning) = marker_warning {
-                    StatusMessage::error(format!("密码本已创建，但版本记录失败: {warning}"))
-                } else if memory_locked {
-                    StatusMessage::success("密码本已创建")
-                } else {
-                    StatusMessage::info("密码本已创建，但系统不允许锁定全部敏感内存，防护已降级")
-                });
+                self.status = Some(
+                    if let Some(warning) = merge_warnings(storage_warning, marker_warning) {
+                        StatusMessage::error(format!("密码本已创建，但需要确认: {warning}"))
+                    } else if memory_locked {
+                        StatusMessage::success("密码本已创建，核心敏感内存已锁定")
+                    } else {
+                        StatusMessage::info(
+                            "密码本已创建，但系统不允许锁定核心敏感内存，防护已降级",
+                        )
+                    },
+                );
             }
             JobMessage::Saved {
                 file_version,
                 path,
                 revision,
+                storage_warning,
                 marker_warning,
+                content,
             } => {
+                self.content = content;
                 if self.path.as_ref() != Some(&path) {
                     self.status = Some(StatusMessage::error("保存结果对应的路径已变化，已忽略"));
                     return;
@@ -495,11 +658,13 @@ impl CipherKeepApp {
                 let current_revision_saved = self.content_revision == revision;
                 if current_revision_saved {
                     self.dirty = false;
-                    self.status = Some(if let Some(warning) = marker_warning {
-                        StatusMessage::error(format!("修改已加密保存，但版本记录失败: {warning}"))
-                    } else {
-                        StatusMessage::success("修改已加密保存")
-                    });
+                    self.status = Some(
+                        if let Some(warning) = merge_warnings(storage_warning, marker_warning) {
+                            StatusMessage::error(format!("修改已写入，但需要确认: {warning}"))
+                        } else {
+                            StatusMessage::success("修改已加密保存")
+                        },
+                    );
                 } else {
                     self.status = Some(StatusMessage::error(
                         "保存期间内容发生变化，当前修改仍未保存",
@@ -509,14 +674,28 @@ impl CipherKeepApp {
                     self.close_after_save = false;
                     return;
                 }
+                if self.close_after_save
+                    && !self.signal_shutdown
+                    && self
+                        .status
+                        .as_ref()
+                        .is_some_and(|status| matches!(status.kind, StatusKind::Error))
+                {
+                    self.close_after_save = false;
+                    self.close_failure_dialog = true;
+                    return;
+                }
                 if self.close_after_save {
                     self.close_after_save = false;
                     self.allow_close = true;
                 } else if let Some(action) = after_save {
-                    self.perform_action(action);
+                    self.perform_action_after_save(action);
                 }
             }
-            JobMessage::Cancelled => {
+            JobMessage::Cancelled { content } => {
+                if let Some(content) = content {
+                    self.content = content;
+                }
                 let closing = self.signal_shutdown || self.close_after_save;
                 self.signal_shutdown = false;
                 self.close_after_save = false;
@@ -528,10 +707,15 @@ impl CipherKeepApp {
                         "后台操作已取消，窗口因存在未保存修改而保持打开",
                     ));
                 } else if let Some(action) = after_save {
-                    self.perform_action(action);
-                    self.status = Some(StatusMessage::error(
-                        "后台操作已安全终止，密码本已锁定；未保存修改已丢弃",
-                    ));
+                    if action == PendingAction::AutoLock {
+                        self.lock_preserving_recovery(
+                            "后台保存已取消，已安全自动锁定；未保存修改已保留，重新解锁后可恢复",
+                        );
+                    } else {
+                        self.lock_preserving_recovery(
+                            "后台保存已取消，密码本已锁定；未保存修改已保留，重新解锁后可恢复",
+                        );
+                    }
                 } else if kind == Some(JobKind::Save) {
                     self.status = Some(StatusMessage::error(
                         "保存已安全终止，当前修改仍未保存，请重试",
@@ -540,12 +724,15 @@ impl CipherKeepApp {
                     self.status = Some(StatusMessage::info("后台操作已安全终止，请重试"));
                 }
             }
-            JobMessage::Failed(error) => {
+            JobMessage::Failed { error, content } => {
+                if let Some(content) = content {
+                    self.content = content;
+                }
                 let was_closing = self.close_after_save;
                 self.close_after_save = false;
                 self.last_activity_boot = boot_time();
                 self.clear_password_fields();
-                self.status = Some(StatusMessage::error(error));
+                self.status = Some(StatusMessage::error(&error));
                 if kind == Some(JobKind::Unlock) {
                     self.unlock_failures = self.unlock_failures.saturating_add(1);
                     let delay = 1_u64
@@ -561,9 +748,8 @@ impl CipherKeepApp {
                 } else if was_closing {
                     self.close_failure_dialog = true;
                 } else if after_save == Some(PendingAction::AutoLock) {
-                    self.lock_current();
-                    self.status = Some(StatusMessage::error(
-                        "保存失败，已为安全强制锁定；未保存修改已丢弃",
+                    self.lock_preserving_recovery(format!(
+                        "{error}；保存失败，已为安全自动锁定；未保存修改已保留，重新解锁后可恢复"
                     ));
                 } else if after_save.is_some() {
                     self.failed_action = after_save;
@@ -631,7 +817,9 @@ impl CipherKeepApp {
                 job_password.as_ref(),
                 || job_cancel.load(Ordering::Acquire),
             ) {
-                Ok(_) if job_cancel.load(Ordering::Acquire) => JobMessage::Cancelled,
+                Ok(_) if job_cancel.load(Ordering::Acquire) => {
+                    JobMessage::Cancelled { content: None }
+                }
                 Ok((content, session_key, file_version)) => {
                     let rollback_warning =
                         vault::rollback_status(&job_path, &file_version).warning();
@@ -643,8 +831,13 @@ impl CipherKeepApp {
                         path: job_path,
                     }
                 }
-                Err(_) if job_cancel.load(Ordering::Acquire) => JobMessage::Cancelled,
-                Err(error) => JobMessage::Failed(error.to_string()),
+                Err(_) if job_cancel.load(Ordering::Acquire) => {
+                    JobMessage::Cancelled { content: None }
+                }
+                Err(error) => JobMessage::Failed {
+                    error: error.to_string(),
+                    content: None,
+                },
             };
             let _ = sender.send(message);
         });
@@ -709,16 +902,23 @@ impl CipherKeepApp {
                 job_password.as_ref(),
                 || job_cancel.load(Ordering::Acquire),
             ) {
-                Ok((session_key, file_version)) => JobMessage::Created {
+                Ok((session_key, file_version, storage_warning)) => JobMessage::Created {
                     session_key,
-                    marker_warning: vault::record_current_version(&job_path, &file_version)
-                        .err()
-                        .map(|error| format!("{error:#}")),
+                    marker_warning: version_record_warning(vault::record_current_version(
+                        &job_path,
+                        &file_version,
+                    )),
                     file_version,
                     path: job_path,
+                    storage_warning,
                 },
-                Err(_) if job_cancel.load(Ordering::Acquire) => JobMessage::Cancelled,
-                Err(error) => JobMessage::Failed(error.to_string()),
+                Err(_) if job_cancel.load(Ordering::Acquire) => {
+                    JobMessage::Cancelled { content: None }
+                }
+                Err(error) => JobMessage::Failed {
+                    error: error.to_string(),
+                    content: None,
+                },
             };
             let _ = sender.send(message);
         });
@@ -755,7 +955,7 @@ impl CipherKeepApp {
         let job_session_key = session_key.clone();
         let job_file_version = file_version.clone();
         let revision = self.content_revision;
-        let content = LockedText::new(self.content.to_string());
+        let content = std::mem::replace(&mut self.content, LockedText::new(String::new()));
         let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
@@ -767,22 +967,24 @@ impl CipherKeepApp {
                 &job_file_version,
                 || job_cancel.load(Ordering::Acquire),
             ) {
-                Ok(file_version) => JobMessage::Saved {
-                    marker_warning: vault::record_current_version(&job_path, &file_version)
-                        .err()
-                        .map(|error| format!("{error:#}")),
+                Ok((file_version, storage_warning)) => JobMessage::Saved {
+                    marker_warning: version_record_warning(vault::record_current_version(
+                        &job_path,
+                        &file_version,
+                    )),
                     file_version,
                     path: job_path,
                     revision,
+                    storage_warning,
+                    content,
                 },
-                Err(_) if job_cancel.load(Ordering::Acquire) => {
-                    drop(content);
-                    JobMessage::Cancelled
-                }
-                Err(error) => {
-                    drop(content);
-                    JobMessage::Failed(error.to_string())
-                }
+                Err(_) if job_cancel.load(Ordering::Acquire) => JobMessage::Cancelled {
+                    content: Some(content),
+                },
+                Err(error) => JobMessage::Failed {
+                    error: error.to_string(),
+                    content: Some(content),
+                },
             };
             let _ = sender.send(message);
         });
@@ -815,22 +1017,102 @@ impl CipherKeepApp {
         self.lock_current();
     }
 
+    fn perform_action_after_save(&mut self, action: PendingAction) {
+        let saved_status = self.status.take();
+        self.perform_action(action);
+        if let Some(status) = saved_status {
+            self.status = Some(status_after_lock(status));
+        }
+    }
+
+    fn lock_preserving_recovery(&mut self, message: impl Into<String>) {
+        let recovery = std::mem::replace(&mut self.content, LockedText::new(String::new()));
+        self.lock_current();
+        if let Some(mut previous) = self.recovery_content.take() {
+            previous.wipe();
+        }
+        self.recovery_content = Some(recovery);
+        self.status = Some(StatusMessage::error(message));
+    }
+
+    fn clear_content_history(&mut self) {
+        clear_locked_history(&mut self.content_undo);
+        clear_locked_history(&mut self.content_redo);
+    }
+
+    fn record_content_undo(&mut self) {
+        push_bounded_history(
+            &mut self.content_undo,
+            LockedText::new(self.content.to_string()),
+        );
+        clear_locked_history(&mut self.content_redo);
+    }
+
+    fn handle_content_history_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Editor
+            || self.busy.is_some()
+            || self.rollback_warning.is_some()
+            || self.pending_action.is_some()
+            || self.failed_action.is_some()
+            || self.close_failure_dialog
+            || self.recovery_discard_confirm
+        {
+            return;
+        }
+        let redo_requested = ctx.input_mut(|input| {
+            input.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+        });
+        if redo_requested {
+            self.restore_content_history(ctx, false);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.restore_content_history(ctx, true);
+        }
+    }
+
+    fn restore_content_history(&mut self, ctx: &egui::Context, undo: bool) {
+        let (source, destination) = if undo {
+            (&mut self.content_undo, &mut self.content_redo)
+        } else {
+            (&mut self.content_redo, &mut self.content_undo)
+        };
+        let Some(previous) = source.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.content, previous);
+        push_bounded_history(destination, current);
+        self.content_revision = self.content_revision.wrapping_add(1);
+        self.dirty = true;
+        self.invalidate_search_content();
+        reset_text_edit_state(ctx, CONTENT_EDITOR_ID, 0);
+        self.status = Some(StatusMessage::info(if undo {
+            "已撤销正文修改"
+        } else {
+            "已重做正文修改"
+        }));
+    }
+
     fn lock_current(&mut self) {
         self.content.wipe();
-        reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
+        self.clear_content_history();
+        reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, 0);
         self.session_key = None;
         self.file_version = None;
         self.dirty = false;
-        self.search.zeroize();
+        self.search.wipe();
         self.search_cache = None;
-        reset_text_edit_state(&self.ui_ctx, SEARCH_FIELD_ID, 4);
+        self.search_snapshot = None;
+        self.search_job = None;
+        self.search_debounce_since = None;
+        reset_text_edit_state(&self.ui_ctx, SEARCH_FIELD_ID, 0);
         self.clear_password_fields();
         self.screen = Screen::Locked;
         self.pending_action = None;
         self.failed_action = None;
         self.close_failure_dialog = false;
         self.rollback_warning = None;
-        self.clipboard_clear_at = Some(Instant::now());
         self.status = Some(StatusMessage::info("密码本已锁定"));
     }
 
@@ -849,6 +1131,7 @@ impl CipherKeepApp {
             self.status = Some(StatusMessage::error("密码本内容已达大小上限，无法插入模板"));
             return;
         }
+        self.record_content_undo();
         if !self.content.is_empty() && !self.content.ends_with('\n') {
             self.content.push('\n');
         }
@@ -858,26 +1141,104 @@ impl CipherKeepApp {
         self.content.push_str(TEMPLATE);
         self.content_revision = self.content_revision.wrapping_add(1);
         self.dirty = true;
+        self.invalidate_search_content();
         self.status = Some(StatusMessage::info("已插入密码条目模板"));
     }
 
-    fn invalidate_search_cache(&mut self) {
+    fn invalidate_search_query(&mut self) {
         self.search_cache = None;
+        self.search_job = None;
+        self.search_debounce_since = Some(Instant::now());
     }
 
-    fn search_match_count(&mut self) -> usize {
+    fn invalidate_search_content(&mut self) {
+        self.search_cache = None;
+        self.search_snapshot = None;
+        self.search_job = None;
+        self.search_debounce_since = Some(Instant::now());
+    }
+
+    fn search_match_count(&mut self, ctx: &egui::Context) -> Option<usize> {
         if self.search.is_empty() {
-            return 0;
+            self.search_job = None;
+            return Some(0);
         }
         let query_fingerprint: [u8; 32] = Blake2s256::digest(self.search.as_bytes()).into();
         if let Some((revision, fingerprint, count)) = self.search_cache {
             if revision == self.content_revision && fingerprint == query_fingerprint {
-                return count;
+                return Some(count);
             }
         }
-        let count = count_matches(&self.content, &self.search);
-        self.search_cache = Some((self.content_revision, query_fingerprint, count));
-        count
+
+        if let Some(since) = self.search_debounce_since {
+            let elapsed = since.elapsed();
+            if elapsed < SEARCH_DEBOUNCE {
+                ctx.request_repaint_after(SEARCH_DEBOUNCE - elapsed);
+                return None;
+            }
+            self.search_debounce_since = None;
+        }
+
+        let revision = self.content_revision;
+        if let Some(job) = &self.search_job {
+            if job.revision == revision && job.fingerprint == query_fingerprint {
+                match job.receiver.try_recv() {
+                    Ok(result) => {
+                        self.search_job = None;
+                        if let Some(count) = result.count {
+                            self.search_cache = Some((result.revision, result.fingerprint, count));
+                            return Some(count);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(40));
+                        return None;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        self.search_job = None;
+                    }
+                }
+            } else {
+                self.search_job = None;
+            }
+        }
+
+        let snapshot = match &self.search_snapshot {
+            Some((snapshot_revision, snapshot)) if *snapshot_revision == revision => {
+                snapshot.clone()
+            }
+            _ => {
+                let snapshot = Arc::new(LockedBytes::new(self.content.as_bytes().to_vec()));
+                self.search_snapshot = Some((revision, snapshot.clone()));
+                snapshot
+            }
+        };
+        let query = LockedBytes::new(self.search.as_bytes().to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let snapshot_text = std::str::from_utf8(snapshot.as_ref().as_ref()).unwrap_or_default();
+            let query_text = std::str::from_utf8(query.as_ref()).unwrap_or_default();
+            let count = count_matches_cancellable(snapshot_text, query_text, || {
+                worker_cancel.load(Ordering::Acquire)
+            });
+            if !worker_cancel.load(Ordering::Acquire) {
+                let _ = sender.send(SearchCountResult {
+                    revision,
+                    fingerprint: query_fingerprint,
+                    count,
+                });
+            }
+        });
+        self.search_job = Some(SearchJob {
+            receiver,
+            revision,
+            fingerprint: query_fingerprint,
+            cancel,
+        });
+        ctx.request_repaint_after(Duration::from_millis(40));
+        None
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -898,13 +1259,26 @@ impl CipherKeepApp {
         }
     }
 
+    fn refresh_unlock_cooldown(&mut self, ctx: &egui::Context) {
+        let Some(until) = self.unlock_blocked_until else {
+            return;
+        };
+        let now = Instant::now();
+        if now < until {
+            ctx.request_repaint_after(until - now);
+        } else {
+            self.unlock_blocked_until = None;
+            ctx.request_repaint();
+        }
+    }
+
     fn maybe_idle_lock(&mut self, ctx: &egui::Context) {
         if self.screen != Screen::Editor || self.busy.is_some() || self.close_after_save {
             return;
         }
         let now = boot_time();
         let idle_elapsed = now.saturating_sub(self.last_activity_boot);
-        let focused = ctx.input(|input| input.focused);
+        let focused = ctx.input(|input| window_is_focused_for_lock(&input.raw));
         if focused {
             self.focus_lost_since_boot = None;
         } else {
@@ -915,7 +1289,6 @@ impl CipherKeepApp {
             .map(|since| now.saturating_sub(since))
             .unwrap_or_default();
         if idle_elapsed >= IDLE_LOCK_TIMEOUT || focus_elapsed >= FOCUS_LOCK_TIMEOUT {
-            self.clipboard_clear_at = Some(Instant::now());
             if self.dirty {
                 self.status = Some(StatusMessage::info(
                     "窗口空闲或失去焦点，正在保存并自动锁定",
@@ -940,11 +1313,17 @@ impl CipherKeepApp {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.clipboard_clear_at = Some(Instant::now());
         if self.close_failure_dialog
             || self.pending_action.is_some()
             || self.failed_action.is_some()
         {
+            return;
+        }
+        if self.recovery_content.is_some() {
+            self.recovery_discard_confirm = true;
+            self.status = Some(StatusMessage::error(
+                "自动锁定前未能保存的内容仍保留在内存中；请先解锁恢复并保存，或继续编辑后再退出",
+            ));
             return;
         }
         if self.screen == Screen::Editor {
@@ -966,7 +1345,6 @@ impl CipherKeepApp {
     fn handle_shutdown_signal(&mut self, ctx: &egui::Context) {
         if signals::shutdown_requested() && !self.signal_shutdown {
             self.signal_shutdown = true;
-            self.clipboard_clear_at = Some(Instant::now());
             if self.screen == Screen::Editor && self.dirty {
                 self.close_after_save = true;
                 if self.busy.is_none() {
@@ -981,121 +1359,38 @@ impl CipherKeepApp {
         }
     }
 
-    fn update_clipboard_cleanup(&mut self, ctx: &egui::Context) {
-        let copy_result = self
-            .clipboard_copy_job
-            .as_ref()
-            .map(|job| job.receiver.try_recv());
-        match copy_result {
-            Some(Ok(Ok(()))) => {
-                let job = self
-                    .clipboard_copy_job
-                    .take()
-                    .expect("copy job exists while polling its result");
-                let (cleanup, cancel) = job.into_parts();
-                let now = Instant::now();
-                let clear_immediately = self.screen == Screen::Locked
-                    || self
-                        .clipboard_clear_at
-                        .is_some_and(|clear_at| clear_at <= now);
-                self.clipboard_cleanup = Some(cleanup);
-                self.clipboard_copy_cancel = Some(cancel);
-                self.clipboard_clear_at = Some(if clear_immediately {
-                    now
-                } else {
-                    now + CLIPBOARD_CLEAR_TIMEOUT
-                });
-                self.status = Some(StatusMessage::info("安全复制已确认，剪贴板内容将自动清理"));
-            }
-            Some(Ok(Err(error))) => {
-                self.clipboard_copy_job = None;
-                self.status = Some(StatusMessage::error(format!("安全复制失败: {error}")));
-            }
-            Some(Err(TryRecvError::Empty)) => {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.clipboard_copy_job = None;
-                self.status = Some(StatusMessage::error("安全复制的完成确认意外中止"));
-            }
-            None => {}
+    fn run_lifecycle(&mut self, ctx: &egui::Context) {
+        self.poll_job(ctx);
+        self.handle_close_request(ctx);
+        self.handle_shutdown_signal(ctx);
+        self.refresh_unlock_cooldown(ctx);
+        self.maybe_idle_lock(ctx);
+        self.content.ensure_locked();
+        self.password_input.ensure_locked();
+        self.confirmation_input.ensure_locked();
+        if let Some(recovery) = &mut self.recovery_content {
+            recovery.ensure_locked();
         }
+        if self.allow_close {
+            self.clear_sensitive_state_for_close(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
 
-        if let Some(receiver) = &self.clipboard_job {
-            match receiver.try_recv() {
-                Ok(Ok(true)) => {
-                    self.clipboard_job = None;
-                    self.status = Some(StatusMessage::info("剪贴板中的密码内容已由后台进程清理"));
-                }
-                Ok(Ok(false)) => {
-                    self.clipboard_job = None;
-                    self.status = Some(StatusMessage::info("剪贴板已被其他内容替换，未覆盖新内容"));
-                }
-                Ok(Err(error)) => {
-                    self.clipboard_job = None;
-                    self.status = Some(StatusMessage::error(error));
-                }
-                Err(TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.clipboard_job = None;
-                    self.status = Some(StatusMessage::error("剪贴板清理任务意外中止"));
-                }
-            }
+    fn clear_sensitive_state_for_close(&mut self, ctx: &egui::Context) {
+        self.clear_password_fields();
+        self.content.wipe();
+        if let Some(mut recovery) = self.recovery_content.take() {
+            recovery.wipe();
         }
-
-        let copied_text = ctx.output_mut(|output| {
-            let mut copied = None;
-            output.commands.retain_mut(|command| match command {
-                egui::OutputCommand::CopyText(text) => {
-                    copied = Some(std::mem::take(text));
-                    false
-                }
-                egui::OutputCommand::TextSelectionSettled(_) => false,
-                _ => true,
-            });
-            copied
-        });
-        if let Some(copied_text) =
-            copied_text.filter(|text| !text.is_empty() && text.as_str() != " ")
-        {
-            let mut copied_text = Zeroizing::new(copied_text);
-            if let Some(previous) = self.clipboard_copy_job.take() {
-                previous.cancel();
-            }
-            if let Some(cancel) = self.clipboard_copy_cancel.take() {
-                let _ = cancel.send(());
-            }
-            match clipboard::queue_secure_copy(copied_text.to_string()) {
-                Ok(job) => {
-                    self.clipboard_copy_job = Some(job);
-                    self.status = Some(StatusMessage::info("正在等待剪贴板复制进程确认写入"));
-                }
-                Err(error) => {
-                    self.status = Some(StatusMessage::error(format!("安全复制失败: {error}")));
-                }
-            }
-            copied_text.zeroize();
-        }
-        let Some(clear_at) = self.clipboard_clear_at else {
-            return;
-        };
-        let now = Instant::now();
-        if now >= clear_at {
-            self.clipboard_clear_at = None;
-            if let Some(cleanup) = self.clipboard_cleanup.take() {
-                self.clipboard_copy_cancel = None;
-                self.clipboard_job = Some(clipboard::start_clear(cleanup));
-                ctx.request_repaint_after(Duration::from_millis(50));
-            } else if self.clipboard_copy_job.is_none() {
-                self.status = Some(StatusMessage::info("剪贴板内容已过期或已被替换"));
-            }
-        } else {
-            if self.clipboard_job.is_none() {
-                ctx.request_repaint_after(clear_at - now);
-            }
-        }
+        self.search.wipe();
+        self.search_cache = None;
+        self.search_snapshot = None;
+        self.search_job = None;
+        self.search_debounce_since = None;
+        self.clear_content_history();
+        reset_text_edit_state(ctx, CONTENT_EDITOR_ID, 0);
+        reset_text_edit_state(ctx, SEARCH_FIELD_ID, 0);
     }
 
     fn render_locked(&mut self, ui: &mut egui::Ui) {
@@ -1166,48 +1461,60 @@ impl CipherKeepApp {
 
                             ui.add_space(15.0);
                             ui.label(RichText::new("主密码").strong());
+                            let mut password_buffer = ByteLimitedText::locked(
+                                &mut self.password_input,
+                                MAX_MASTER_PASSWORD_BYTES,
+                            );
                             let password_response = ui.add_enabled(
                                 self.busy.is_none(),
-                                egui::TextEdit::singleline(&mut *self.password_input)
+                                egui::TextEdit::singleline(&mut password_buffer)
                                     .id(egui::Id::unique(PASSWORD_FIELD_ID))
                                     .password(!self.show_passwords)
-                                    .char_limit(MAX_MASTER_PASSWORD_BYTES)
+                                    .char_limit(usize::MAX)
                                     .hint_text("至少 12 个字符")
                                     .desired_width(ui.available_width()),
                             );
-
+                            let password_truncated = password_buffer.truncated;
                             let creating = matches!(target, Ok((_, PathKind::Missing)));
+                            let mut confirmation_truncated = false;
                             let confirmation_response = if creating {
                                 ui.add_space(10.0);
                                 ui.label(RichText::new("确认主密码").strong());
-                                Some(
-                                    ui.add_enabled(
-                                        self.busy.is_none(),
-                                        egui::TextEdit::singleline(&mut *self.confirmation_input)
-                                            .id(egui::Id::unique(CONFIRMATION_FIELD_ID))
-                                            .password(!self.show_passwords)
-                                            .char_limit(MAX_MASTER_PASSWORD_BYTES)
-                                            .hint_text("再次输入主密码")
-                                            .desired_width(ui.available_width()),
-                                    ),
-                                )
+                                let mut confirmation_buffer = ByteLimitedText::locked(
+                                    &mut self.confirmation_input,
+                                    MAX_MASTER_PASSWORD_BYTES,
+                                );
+                                let response = ui.add_enabled(
+                                    self.busy.is_none(),
+                                    egui::TextEdit::singleline(&mut confirmation_buffer)
+                                        .id(egui::Id::unique(CONFIRMATION_FIELD_ID))
+                                        .password(!self.show_passwords)
+                                        .char_limit(usize::MAX)
+                                        .hint_text("再次输入主密码")
+                                        .desired_width(ui.available_width()),
+                                );
+                                confirmation_truncated = confirmation_buffer.truncated;
+                                Some(response)
                             } else {
                                 None
                             };
-                            if password_response.changed()
-                                && truncate_utf8_to_bytes(
-                                    &mut self.password_input,
-                                    MAX_MASTER_PASSWORD_BYTES,
-                                )
+                            if password_truncated
+                                || (password_response.changed()
+                                    && truncate_utf8_to_bytes(
+                                        &mut self.password_input,
+                                        MAX_MASTER_PASSWORD_BYTES,
+                                    ))
                             {
                                 self.status =
                                     Some(StatusMessage::error("主密码不能超过 1024 字节"));
                             }
-                            if confirmation_response.is_some_and(|response| response.changed())
-                                && truncate_utf8_to_bytes(
-                                    &mut self.confirmation_input,
-                                    MAX_MASTER_PASSWORD_BYTES,
-                                )
+                            if confirmation_truncated
+                                || (confirmation_response
+                                    .is_some_and(|response| response.changed())
+                                    && truncate_utf8_to_bytes(
+                                        &mut self.confirmation_input,
+                                        MAX_MASTER_PASSWORD_BYTES,
+                                    ))
                             {
                                 self.status =
                                     Some(StatusMessage::error("主密码不能超过 1024 字节"));
@@ -1271,6 +1578,18 @@ impl CipherKeepApp {
                                 });
                             }
                             self.render_status(ui);
+                            if self.recovery_content.is_some() {
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(
+                                        ERROR,
+                                        "有一份自动锁定前未能保存的正文等待恢复",
+                                    );
+                                    if ui.button("放弃恢复内容").clicked() {
+                                        self.recovery_discard_confirm = true;
+                                    }
+                                });
+                            }
                             if unlock_blocked {
                                 ui.colored_label(ERROR, "连续解锁失败，已暂时限制重试");
                             }
@@ -1358,6 +1677,27 @@ impl CipherKeepApp {
                 });
             });
 
+        egui::Panel::top("cipherkeep_clipboard_boundary")
+            .exact_size(42.0)
+            .frame(
+                egui::Frame::default()
+                    .fill(CARD)
+                    .inner_margin(egui::Margin::symmetric(18, 7))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
+            )
+            .show(root_ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "密码本解密后，复制、粘贴及剪贴板内容的保存与安全由用户和操作系统负责，与本程序无关。",
+                        )
+                        .small()
+                        .color(ACCENT),
+                    )
+                    .wrap(),
+                );
+            });
+
         egui::Panel::bottom("cipherkeep_status")
             .exact_size(30.0)
             .frame(
@@ -1401,36 +1741,48 @@ impl CipherKeepApp {
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("搜索").color(MUTED));
+                    let mut search_buffer =
+                        ByteLimitedText::locked(&mut self.search, MAX_SEARCH_BYTES);
                     let search_response = ui.add_enabled(
                         editor_enabled,
-                        egui::TextEdit::singleline(&mut self.search)
+                        egui::TextEdit::singleline(&mut search_buffer)
                             .id(egui::Id::unique(SEARCH_FIELD_ID))
-                            .char_limit(MAX_SEARCH_BYTES)
+                            .char_limit(usize::MAX)
                             .hint_text("输入关键词，实时统计匹配数量")
                             .desired_width((ui.available_width() - 150.0).max(180.0)),
                     );
-                    if search_response.changed() {
-                        if truncate_utf8_to_bytes(&mut self.search, MAX_SEARCH_BYTES) {
+                    let search_truncated = search_buffer.truncated;
+                    if search_response.changed() || search_truncated {
+                        if search_truncated
+                            || truncate_utf8_to_bytes(&mut self.search, MAX_SEARCH_BYTES)
+                        {
                             self.status =
                                 Some(StatusMessage::error("搜索词不能超过 4096 字节"));
                         }
-                        self.invalidate_search_cache();
+                        self.invalidate_search_query();
                     }
                     if !self.search.is_empty()
                         && ui
                             .add_enabled(editor_enabled, egui::Button::new("清除").small())
                             .clicked()
                     {
-                        self.search.zeroize();
-                        self.invalidate_search_cache();
+                        self.search.wipe();
+                        self.invalidate_search_query();
                     }
                     if !self.search.is_empty() {
-                        let matches = self.search_match_count();
-                        ui.label(
-                            RichText::new(format!("{matches} 处匹配"))
-                                .small()
-                                .color(if matches == 0 { MUTED } else { ACCENT }),
-                        );
+                        match self.search_match_count(ui.ctx()) {
+                            Some(matches) => {
+                                ui.label(
+                                    RichText::new(format!("{matches} 处匹配"))
+                                        .small()
+                                        .color(if matches == 0 { MUTED } else { ACCENT }),
+                                );
+                            }
+                            None => {
+                                ui.spinner();
+                                ui.label(RichText::new("正在后台统计").small().color(MUTED));
+                            }
+                        }
                     }
                 });
                 ui.add_space(10.0);
@@ -1445,23 +1797,34 @@ impl CipherKeepApp {
                             .id_salt("password_editor_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let response = ui.add_enabled(
-                                    editor_enabled,
-                                    egui::TextEdit::multiline(&mut *self.content)
-                                        .id(egui::Id::unique(CONTENT_EDITOR_ID))
-                                        .char_limit(MAX_EDITOR_CONTENT_BYTES)
-                                        .code_editor()
-                                        .desired_rows(34)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text(
-                                            "网站: example.com\n账号: name@example.com\n密码: ••••••••\n备注:",
-                                        ),
-                                );
-                                if response.changed() {
-                                    let too_large = truncate_utf8_to_bytes(
-                                        &mut self.content,
-                                        MAX_EDITOR_CONTENT_BYTES,
+                                let (response, content_truncated) = {
+                                    let mut content_buffer =
+                                        ByteLimitedText::with_undo_history(
+                                            &mut self.content,
+                                            MAX_EDITOR_CONTENT_BYTES,
+                                            &mut self.content_undo,
+                                        );
+                                    let response = ui.add_enabled(
+                                        editor_enabled,
+                                        egui::TextEdit::multiline(&mut content_buffer)
+                                            .id(egui::Id::unique(CONTENT_EDITOR_ID))
+                                            .char_limit(usize::MAX)
+                                            .code_editor()
+                                            .desired_rows(34)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text(
+                                                "网站: example.com\n账号: name@example.com\n密码: ••••••••\n备注:",
+                                            ),
                                     );
+                                    (response, content_buffer.truncated)
+                                };
+                                if response.changed() || content_truncated {
+                                    clear_locked_history(&mut self.content_redo);
+                                    let too_large = content_truncated
+                                        || truncate_utf8_to_bytes(
+                                            &mut self.content,
+                                            MAX_EDITOR_CONTENT_BYTES,
+                                        );
                                     self.content_revision =
                                         self.content_revision.wrapping_add(1);
                                     self.dirty = true;
@@ -1472,7 +1835,7 @@ impl CipherKeepApp {
                                     } else {
                                         self.status = None;
                                     }
-                                    self.invalidate_search_cache();
+                                    self.invalidate_search_content();
                                 }
                             });
                     });
@@ -1535,14 +1898,18 @@ impl CipherKeepApp {
             return;
         }
         let mut choice = None;
-        egui::Window::new("保存失败")
+        egui::Window::new("窗口未自动关闭")
             .id(egui::Id::unique("cipherkeep_close_failure_dialog"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_width(400.0);
-                ui.label("修改未能保存，窗口暂时保持打开。");
+                if let Some(status) = &self.status {
+                    ui.colored_label(ERROR, &status.text);
+                } else {
+                    ui.label("后台操作未完成，窗口暂时保持打开。");
+                }
                 ui.label(RichText::new("可以重试、继续编辑，或明确放弃修改并退出。").color(MUTED));
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -1664,11 +2031,18 @@ impl CipherKeepApp {
                     _ => Err("当前密码本版本信息不可用".to_owned()),
                 };
                 match accepted {
-                    Ok(generation) => {
+                    Ok(update) => {
                         self.rollback_warning = None;
-                        self.status = Some(StatusMessage::info(format!(
-                            "已接受当前密码本版本，本地版本代数更新为 {generation}"
-                        )));
+                        self.status = Some(if let Some(warning) = update.warning {
+                            StatusMessage::error(format!(
+                                "已接受当前密码本版本，但版本记录持久化状态不确定: {warning}"
+                            ))
+                        } else {
+                            StatusMessage::info(format!(
+                                "已接受当前密码本版本，本地版本代数更新为 {}",
+                                update.generation
+                            ))
+                        });
                     }
                     Err(error) => {
                         self.status =
@@ -1686,6 +2060,55 @@ impl CipherKeepApp {
         }
     }
 
+    fn render_recovery_discard_dialog(&mut self, ctx: &egui::Context) {
+        if !self.recovery_discard_confirm || self.recovery_content.is_none() {
+            return;
+        }
+        let mut discard_and_exit = false;
+        let mut keep = false;
+        egui::Window::new("放弃未保存的恢复内容？")
+            .id(egui::Id::unique("cipherkeep_recovery_discard_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.colored_label(
+                    ERROR,
+                    "这份正文来自自动锁定前保存失败的内容，尚未可靠写入密码本。",
+                );
+                ui.label(
+                    RichText::new(
+                        "建议取消后输入主密码恢复并保存。放弃将永久清除这份内存副本并退出程序。",
+                    )
+                    .color(MUTED),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("保留恢复内容").fill(ACCENT_DARK))
+                        .clicked()
+                    {
+                        keep = true;
+                    }
+                    if ui.button("放弃并退出").clicked() {
+                        discard_and_exit = true;
+                    }
+                });
+            });
+
+        if keep {
+            self.recovery_discard_confirm = false;
+        } else if discard_and_exit {
+            if let Some(mut recovery) = self.recovery_content.take() {
+                recovery.wipe();
+            }
+            self.recovery_discard_confirm = false;
+            self.status = Some(StatusMessage::info("已明确放弃未保存的恢复内容"));
+            self.allow_close = true;
+        }
+    }
+
     fn render_status(&self, ui: &mut egui::Ui) {
         if let Some(status) = &self.status {
             ui.add_space(10.0);
@@ -1700,33 +2123,29 @@ impl CipherKeepApp {
 }
 
 impl eframe::App for CipherKeepApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_lifecycle(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.note_activity(&ctx);
-        self.poll_job(&ctx);
-        self.handle_close_request(&ctx);
-        self.handle_shutdown_signal(&ctx);
-        self.handle_shortcuts(&ctx);
-        self.maybe_idle_lock(&ctx);
+        self.handle_content_history_shortcuts(&ctx);
         match self.screen {
             Screen::Locked => self.render_locked(ui),
             Screen::Editor => self.render_editor(ui),
         }
+        self.handle_shortcuts(&ctx);
         self.render_pending_dialog(&ctx);
         self.render_close_failure_dialog(&ctx);
         self.render_failed_action_dialog(&ctx);
         self.render_rollback_warning_dialog(&ctx);
+        self.render_recovery_discard_dialog(&ctx);
         self.content.ensure_locked();
         self.password_input.ensure_locked();
         self.confirmation_input.ensure_locked();
-        self.update_clipboard_cleanup(&ctx);
-        if self.allow_close {
-            self.clear_password_fields();
-            self.content.wipe();
-            self.search.zeroize();
-            reset_text_edit_state(&ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
-            reset_text_edit_state(&ctx, SEARCH_FIELD_ID, 4);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if let Some(recovery) = &mut self.recovery_content {
+            recovery.ensure_locked();
         }
     }
 }
@@ -1734,13 +2153,16 @@ impl eframe::App for CipherKeepApp {
 impl Drop for CipherKeepApp {
     fn drop(&mut self) {
         self.content.wipe();
+        if let Some(mut recovery) = self.recovery_content.take() {
+            recovery.wipe();
+        }
         self.password_input.wipe();
         self.confirmation_input.wipe();
-        self.search.zeroize();
+        self.search.wipe();
         reset_text_edit_state(&self.ui_ctx, PASSWORD_FIELD_ID, 0);
         reset_text_edit_state(&self.ui_ctx, CONFIRMATION_FIELD_ID, 0);
-        reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
-        reset_text_edit_state(&self.ui_ctx, SEARCH_FIELD_ID, 4);
+        reset_text_edit_state(&self.ui_ctx, CONTENT_EDITOR_ID, 0);
+        reset_text_edit_state(&self.ui_ctx, SEARCH_FIELD_ID, 0);
     }
 }
 
@@ -1764,21 +2186,101 @@ fn boot_time() -> Duration {
     wall_clock()
 }
 
+fn window_is_focused_for_lock(input: &egui::RawInput) -> bool {
+    let viewport = input.viewport();
+    if !input.focused || viewport.minimized == Some(true) || viewport.occluded == Some(true) {
+        return false;
+    }
+    viewport.focused.unwrap_or(true)
+}
+
 fn wall_clock() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
 }
 
-fn count_matches(content: &str, query: &str) -> usize {
-    if query.is_empty() {
-        return 0;
+fn merge_warnings(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}；{second}")),
+        (Some(warning), None) | (None, Some(warning)) => Some(warning),
+        (None, None) => None,
     }
-    let lowered_content = Zeroizing::new(content.to_lowercase());
-    let lowered_query = Zeroizing::new(query.to_lowercase());
-    lowered_content
-        .match_indices(lowered_query.as_str())
-        .count()
+}
+
+fn status_after_lock(mut status: StatusMessage) -> StatusMessage {
+    status.text.push_str("；密码本已锁定");
+    status
+}
+
+fn version_record_warning(
+    result: Result<vault::VersionRecordUpdate, anyhow::Error>,
+) -> Option<String> {
+    match result {
+        Ok(update) => update.warning,
+        Err(error) => Some(format!("{error:#}")),
+    }
+}
+
+#[cfg(test)]
+fn count_matches(content: &str, query: &str) -> usize {
+    count_matches_cancellable(content, query, || false).unwrap_or(0)
+}
+
+fn count_matches_cancellable(
+    content: &str,
+    query: &str,
+    is_cancelled: impl Fn() -> bool,
+) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    if is_cancelled() {
+        return None;
+    }
+    if content.is_ascii() {
+        if !query.is_ascii() {
+            return Some(0);
+        }
+        let haystack = content.as_bytes();
+        let needle = query.as_bytes();
+        let mut count = 0;
+        let mut offset = 0;
+        while offset <= haystack.len() {
+            if is_cancelled() {
+                return None;
+            }
+            let Some(relative) = haystack[offset..]
+                .windows(needle.len())
+                .position(|candidate| candidate.eq_ignore_ascii_case(needle))
+            else {
+                break;
+            };
+            count += 1;
+            offset += relative + needle.len();
+        }
+        return Some(count);
+    }
+    let lowered_content = LockedBytes::new(content.to_lowercase().into_bytes());
+    let lowered_query = LockedBytes::new(query.to_lowercase().into_bytes());
+    if is_cancelled() {
+        return None;
+    }
+    let needle = std::str::from_utf8(lowered_query.as_ref()).unwrap_or_default();
+    let haystack = std::str::from_utf8(lowered_content.as_ref()).unwrap_or_default();
+    let mut count = 0;
+    let mut offset = 0;
+    while offset <= haystack.len() {
+        if is_cancelled() {
+            return None;
+        }
+        let Some(relative) = haystack[offset..].find(needle) else {
+            break;
+        };
+        count += 1;
+        offset += relative + needle.len();
+    }
+    Some(count)
 }
 
 fn validate_master_password(password: &str) -> Result<(), String> {
@@ -1893,12 +2395,35 @@ fn truncate_utf8_to_bytes(text: &mut String, maximum: usize) -> bool {
     if text.len() <= maximum {
         return false;
     }
+    let boundary = floor_utf8_boundary(text, maximum);
+    let mut removed = text.split_off(boundary);
+    removed.zeroize();
+    true
+}
+
+fn push_bounded_history(history: &mut Vec<LockedText>, snapshot: LockedText) {
+    if history.len() >= CONTENT_UNDO_DEPTH {
+        let mut oldest = history.remove(0);
+        oldest.wipe();
+    }
+    history.push(snapshot);
+}
+
+fn clear_locked_history(history: &mut Vec<LockedText>) {
+    for mut snapshot in history.drain(..) {
+        snapshot.wipe();
+    }
+}
+
+fn floor_utf8_boundary(text: &str, maximum: usize) -> usize {
+    if maximum >= text.len() {
+        return text.len();
+    }
     let mut boundary = maximum;
-    while !text.is_char_boundary(boundary) {
+    while boundary > 0 && !text.is_char_boundary(boundary) {
         boundary -= 1;
     }
-    text.truncate(boundary);
-    true
+    boundary
 }
 
 fn reset_text_edit_state(ctx: &egui::Context, id: &str, undo_depth: usize) {
@@ -2012,22 +2537,21 @@ mod tests {
 
     #[test]
     fn content_undo_history_has_a_small_hard_limit() {
-        let ctx = egui::Context::default();
-        reset_text_edit_state(&ctx, CONTENT_EDITOR_ID, CONTENT_UNDO_DEPTH);
-        let widget_id = egui::Id::unique(CONTENT_EDITOR_ID);
+        let mut content = LockedText::new(String::new());
+        let mut history = Vec::new();
+        for revision in 0..6 {
+            let mut buffer = ByteLimitedText::with_undo_history(
+                &mut content,
+                MAX_EDITOR_CONTENT_BYTES,
+                &mut history,
+            );
+            let index = egui::text::CharIndex(buffer.as_str().chars().count());
+            buffer.insert_text(&revision.to_string(), index);
+        }
 
-        let state = egui::TextEdit::load_state(&ctx, widget_id).unwrap();
-        let mut undoer = state.undoer();
-        for revision in 0..10 {
-            undoer.add_undo(&(Default::default(), format!("revision {revision}")));
-        }
-        let mut current = (Default::default(), "revision 9".to_owned());
-        let mut undo_count = 0;
-        while let Some(previous) = undoer.undo(&current) {
-            current = previous.clone();
-            undo_count += 1;
-        }
-        assert!(undo_count <= CONTENT_UNDO_DEPTH);
+        assert_eq!(history.len(), CONTENT_UNDO_DEPTH);
+        assert_eq!(history[0].as_str(), "01");
+        assert_eq!(history[3].as_str(), "01234");
     }
 
     #[test]
@@ -2036,6 +2560,99 @@ mod tests {
         assert!(truncate_utf8_to_bytes(&mut text, 5));
         assert_eq!(text, "abc");
         assert!(!truncate_utf8_to_bytes(&mut text, 3));
+    }
+
+    #[test]
+    fn byte_limited_buffer_rejects_oversize_input_before_storage() {
+        let mut text = LockedText::new(String::new());
+        let mut buffer = ByteLimitedText::locked(&mut text, 5);
+
+        let inserted = buffer.insert_text("a🔐b", egui::text::CharIndex(0));
+
+        assert_eq!(inserted, 2);
+        assert_eq!(buffer.as_str(), "a🔐");
+        assert_eq!(buffer.as_str().len(), 5);
+        assert!(buffer.truncated);
+    }
+
+    #[test]
+    fn search_count_can_abort_stale_work() {
+        assert_eq!(
+            count_matches_cancellable("alpha ALPHA", "alpha", || true),
+            None
+        );
+        assert_eq!(
+            count_matches_cancellable("alpha ALPHA", "alpha", || false),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn hidden_minimized_or_occluded_windows_are_treated_as_unfocused() {
+        let mut input = egui::RawInput::default();
+        assert!(window_is_focused_for_lock(&input));
+
+        input.focused = false;
+        assert!(!window_is_focused_for_lock(&input));
+
+        input.focused = true;
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .focused = Some(false);
+        assert!(!window_is_focused_for_lock(&input));
+
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .focused = Some(true);
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        assert!(!window_is_focused_for_lock(&input));
+
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(false);
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .occluded = Some(true);
+        assert!(!window_is_focused_for_lock(&input));
+
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .occluded = Some(false);
+        assert!(window_is_focused_for_lock(&input));
+    }
+
+    #[test]
+    fn version_record_commit_warning_is_preserved() {
+        assert_eq!(
+            version_record_warning(Ok(vault::VersionRecordUpdate {
+                generation: 3,
+                warning: Some("durability uncertain".to_owned()),
+            })),
+            Some("durability uncertain".to_owned())
+        );
+    }
+
+    #[test]
+    fn persistence_warning_survives_save_and_lock() {
+        let status = status_after_lock(StatusMessage::error("durability uncertain"));
+
+        assert!(matches!(status.kind, StatusKind::Error));
+        assert!(status.text.contains("durability uncertain"));
+        assert!(status.text.contains("密码本已锁定"));
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 本文件记录 CipherKeep 的重要用户可见变更和安全修复。版本遵循语义化版本规范。
 
+## [0.2.1] - 2026-12-13
+
+- 将项目版本更新为 `0.2.1`
+
 ## [0.1.4] - 2026-12-12
 
 - 修复 `Cargo.toml` 中遗漏的 `eframe` `clipboard` feature
@@ -45,6 +49,7 @@
 - 实现受限剪贴板子进程和定时条件清理
 - 增加 MIT 许可证、安全策略、长期支持说明和项目文档
 
+[0.2.1]: https://github.com/Npqy/cipherkeep/releases/tag/v0.2.1
 [0.1.4]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.4
 [0.1.3]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Npqy/cipherkeep/releases/tag/v0.1.2

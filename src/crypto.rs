@@ -27,6 +27,13 @@ pub const CIPHERTEXT_OVERHEAD: usize = METADATA_LEN + TAG_LEN;
 
 type DerivedKey = Zeroizing<[u8; KEY_LEN]>;
 
+pub fn file_format_version(data: &[u8]) -> Option<u8> {
+    if data.get(..MAGIC.len()) != Some(MAGIC.as_slice()) {
+        return None;
+    }
+    data.get(MAGIC.len()).copied()
+}
+
 /// A fixed, authenticated Argon2id session key.
 ///
 /// The key is boxed so its address remains stable for `mlock`, and is zeroized
@@ -164,6 +171,22 @@ pub fn encrypt_new(plaintext: &[u8], password: &[u8]) -> Result<(Vec<u8>, Sessio
     Ok((encrypted, session))
 }
 
+#[cfg(test)]
+pub(crate) fn encrypt_legacy_for_test(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>> {
+    let mut salt = [0_u8; SALT_LEN];
+    let mut nonce = [0_u8; NONCE_LEN];
+    fill_random(&mut salt)?;
+    fill_random(&mut nonce)?;
+    let (key, _memory_locked) = derive_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())?;
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&nonce), plaintext)
+        .map_err(|_| anyhow!("legacy encryption failed"))?;
+    let mut output = build_metadata(LEGACY_VERSION, &salt, &nonce);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
 /// One-shot encryption helper.
 #[cfg(test)]
 pub fn encrypt(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>> {
@@ -249,18 +272,7 @@ mod tests {
     use super::*;
 
     fn encrypt_legacy(plaintext: &[u8], password: &[u8]) -> Result<Vec<u8>> {
-        let mut salt = [0_u8; SALT_LEN];
-        let mut nonce = [0_u8; NONCE_LEN];
-        fill_random(&mut salt)?;
-        fill_random(&mut nonce)?;
-        let (key, _memory_locked) = derive_key(password, &salt)?;
-        let cipher = XChaCha20Poly1305::new_from_slice(key.as_slice())?;
-        let ciphertext = cipher
-            .encrypt(XNonce::from_slice(&nonce), plaintext)
-            .map_err(|_| anyhow!("legacy encryption failed"))?;
-        let mut output = build_metadata(LEGACY_VERSION, &salt, &nonce);
-        output.extend_from_slice(&ciphertext);
-        Ok(output)
+        encrypt_legacy_for_test(plaintext, password)
     }
 
     #[test]
@@ -336,5 +348,19 @@ mod tests {
                 AUTH_FAILURE
             );
         }
+    }
+
+    #[test]
+    fn rejects_v2_ciphertext_relabelled_as_v1() {
+        let encrypted = encrypt(b"authenticated header", b"password-123").unwrap();
+        let mut downgraded = encrypted;
+        downgraded[MAGIC.len()] = LEGACY_VERSION;
+
+        assert_eq!(
+            decrypt(&downgraded, b"password-123")
+                .unwrap_err()
+                .to_string(),
+            AUTH_FAILURE
+        );
     }
 }
